@@ -1,7 +1,6 @@
 import argparse
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor
 
 from loader import BOOK_LOADER_DICT
 from translator import MODEL_DICT

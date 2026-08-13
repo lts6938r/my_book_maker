@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 
 class TaskStatus(str, Enum):
@@ -34,7 +34,7 @@ class ChapterTaskStatus(str, Enum):
 
 
 class TaskStateMachine:
-    _valid_transitions = {
+    _valid_transitions: ClassVar = {
         TaskStatus.PENDING: {
             TaskStatus.RUNNING,
             TaskStatus.CANCELLED,
@@ -67,6 +67,7 @@ class Task:
     completed_chapters: int = 0
     failed_chapters: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     started_at: datetime | None = None
     finished_at: datetime | None = None
     error: str | None = None
@@ -84,6 +85,7 @@ class Task:
             self.started_at = datetime.now(UTC)
         if new_status in {TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.CANCELLED}:
             self.finished_at = datetime.now(UTC)
+        self.updated_at = datetime.now(UTC)
 
     def mark_chapter_completed(self, chapter_id: str) -> None:
         if chapter_id in self.chapter_ids:
@@ -105,6 +107,7 @@ class Task:
             "completed_chapters": self.completed_chapters,
             "failed_chapters": self.failed_chapters,
             "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "finished_at": self.finished_at.isoformat() if self.finished_at else None,
             "error": self.error,
@@ -130,6 +133,9 @@ class Task:
         if created_at:
             obj.created_at = datetime.fromisoformat(str(created_at))
 
+        updated_at = payload.get("updated_at")
+        if updated_at:
+            obj.updated_at = datetime.fromisoformat(str(updated_at))
         started_at = payload.get("started_at")
         if started_at:
             obj.started_at = datetime.fromisoformat(str(started_at))
@@ -147,12 +153,18 @@ class ChapterTask:
     task_id: str
     status: ChapterTaskStatus = ChapterTaskStatus.PENDING
     retry_count: int = 0
+
     started_at: datetime | None = None
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime | None = None
+
     error: str | None = None
     result_path: str | None = None
 
-    def transition_to(self, new_status: ChapterTaskStatus) -> None:
+    def transition_to(
+        self,
+        new_status: ChapterTaskStatus,
+    ) -> None:
         valid = {
             ChapterTaskStatus.PENDING: {
                 ChapterTaskStatus.RUNNING,
@@ -181,20 +193,30 @@ class ChapterTask:
             ChapterTaskStatus.CANCELLED: set(),
         }
 
-        if new_status not in valid.get(self.status, set()):
+        if new_status not in valid.get(
+            self.status,
+            set(),
+        ):
             raise ValueError(
-                f"Invalid chapter state transition: {self.status.value} -> {new_status.value}"
+                "Invalid chapter state transition: "
+                f"{self.status.value} -> "
+                f"{new_status.value}"
             )
 
+        now = datetime.now(UTC)
+
         self.status = new_status
+        self.updated_at = now
+
         if new_status == ChapterTaskStatus.RUNNING and self.started_at is None:
-            self.started_at = datetime.now(UTC)
+            self.started_at = now
+
         if new_status in {
             ChapterTaskStatus.SUCCESS,
             ChapterTaskStatus.FAILED,
             ChapterTaskStatus.CANCELLED,
         }:
-            self.finished_at = datetime.now(UTC)
+            self.finished_at = now
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -202,32 +224,53 @@ class ChapterTask:
             "task_id": self.task_id,
             "status": self.status.value,
             "retry_count": self.retry_count,
-            "started_at": self.started_at.isoformat() if self.started_at else None,
-            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+            "started_at": (self.started_at.isoformat() if self.started_at else None),
+            "finished_at": (self.finished_at.isoformat() if self.finished_at else None),
             "error": self.error,
             "result_path": self.result_path,
+            "updated_at": (self.updated_at.isoformat() if self.updated_at else None),
         }
 
     @classmethod
-    def from_dict(cls, payload: dict[str, object]) -> ChapterTask:
+    def from_dict(
+        cls,
+        payload: dict[str, object],
+    ) -> ChapterTask:
         obj = cls(
             chapter_id=str(payload["chapter_id"]),
             task_id=str(payload["task_id"]),
             status=ChapterTaskStatus(
-                str(payload.get("status", ChapterTaskStatus.PENDING.value))
+                str(
+                    payload.get(
+                        "status",
+                        ChapterTaskStatus.PENDING.value,
+                    )
+                )
             ),
-            retry_count=int(payload.get("retry_count", 0)),
+            retry_count=int(
+                payload.get(
+                    "retry_count",
+                    0,
+                )
+            ),
             error=payload.get("error"),
             result_path=payload.get("result_path"),
         )
 
         started_at = payload.get("started_at")
+
         if started_at:
             obj.started_at = datetime.fromisoformat(str(started_at))
 
         finished_at = payload.get("finished_at")
+
         if finished_at:
             obj.finished_at = datetime.fromisoformat(str(finished_at))
+
+        updated_at = payload.get("updated_at")
+
+        if updated_at:
+            obj.updated_at = datetime.fromisoformat(str(updated_at))
 
         return obj
 
@@ -899,6 +942,7 @@ class WorkerPool:
         max_retries: int = 3,
         logger: StructuredLogger | None = None,
         retry_policy: RetryPolicy | None = None,
+        on_task_update: Callable[[Task], None] | None = None,
     ):
         self.queue = queue
         self.worker_count = max(1, int(worker_count))
@@ -921,6 +965,36 @@ class WorkerPool:
         self._success_count = 0
         self._failed_count = 0
         self._retry_count = 0
+        self.on_task_update = on_task_update
+
+    def _notify_task_update(
+        self,
+        task: object,
+    ) -> None:
+        """
+        Notify the persistence layer that task state changed.
+
+        WorkerPool does not know anything about SQLite.
+        """
+
+        if self.on_task_update is None:
+            return
+
+        try:
+            self.on_task_update(task)
+
+        except Exception as exc:
+            self._log(
+                level="ERROR",
+                event="task_persistence_error",
+                task=task,
+                error=str(exc),
+            )
+
+            # Persistence failure should not silently disappear.
+            #
+            # However, we do not raise here because raising would turn a
+            # successful translation into a retryable worker exception.
 
     # ---------------------------------------------------------
     # Default handler
@@ -1062,30 +1136,50 @@ class WorkerPool:
     # Task state handling
     # ---------------------------------------------------------
 
-    @staticmethod
-    def _transition_to_running(task: object) -> None:
-        status = getattr(task, "status", None)
+    def _transition_to_running(
+        self,
+        task: object,
+    ) -> None:
+        status = getattr(
+            task,
+            "status",
+            None,
+        )
 
         if status is None:
             raise RuntimeError("Task has no status field")
 
-        # IMPORTANT:
-        # Do not execute RUNNING -> RUNNING.
-        if status.value in {"PENDING", "RETRYING"}:
+        if status.value in {
+            "PENDING",
+            "RETRYING",
+        }:
             task.transition_to(type(status).RUNNING)
 
+            self._notify_task_update(task)
+
         elif status.value == "RUNNING":
-            # Already running. Nothing to do.
             return
 
         else:
             raise RuntimeError(f"Cannot execute task in state: {status.value}")
 
-    def _mark_success(self, task: object) -> None:
-        status = getattr(task, "status", None)
+    def _mark_success(
+        self,
+        task: object,
+    ) -> None:
+        status = getattr(
+            task,
+            "status",
+            None,
+        )
+
+        if status is None:
+            raise RuntimeError("Task has no status field")
 
         if status.value != "SUCCESS":
             task.transition_to(type(status).SUCCESS)
+
+        self._notify_task_update(task)
 
         with self._lock:
             self._processed_count += 1
@@ -1099,13 +1193,26 @@ class WorkerPool:
         if error is not None:
             task.error = error
 
-        status = getattr(task, "status", None)
+        status = getattr(
+            task,
+            "status",
+            None,
+        )
 
-        if status.value not in {"FAILED", "SUCCESS", "CANCELLED"}:
+        if status is None:
+            raise RuntimeError("Task has no status field")
+
+        if status.value not in {
+            "FAILED",
+            "SUCCESS",
+            "CANCELLED",
+        }:
             try:
                 task.transition_to(type(status).FAILED)
             except ValueError:
                 pass
+
+        self._notify_task_update(task)
 
         with self._lock:
             self._processed_count += 1
@@ -1119,10 +1226,17 @@ class WorkerPool:
         """
         Prepare a task for retry.
 
-        retry_count stores the number of retries already scheduled.
+        retry_count means:
+            number of retries already scheduled.
         """
 
-        retry_count = int(getattr(task, "retry_count", 0))
+        retry_count = int(
+            getattr(
+                task,
+                "retry_count",
+                0,
+            )
+        )
 
         if retry_count >= self.max_retries:
             return False
@@ -1132,16 +1246,17 @@ class WorkerPool:
         if error is not None:
             task.error = error
 
-        status = getattr(task, "status", None)
+        status = getattr(
+            task,
+            "status",
+            None,
+        )
 
         if status is None:
             return False
 
         try:
-            if status.value == "RUNNING":
-                task.transition_to(type(status).RETRYING)
-
-            elif status.value == "FAILED":
+            if status.value == "RUNNING" or status.value == "FAILED":
                 task.transition_to(type(status).RETRYING)
 
             elif status.value == "RETRYING":
@@ -1152,6 +1267,8 @@ class WorkerPool:
 
         except ValueError:
             return False
+
+        self._notify_task_update(task)
 
         with self._lock:
             self._retry_count += 1
@@ -1198,17 +1315,26 @@ class WorkerPool:
     def _worker_loop(self) -> None:
 
         while True:
-            task = self.queue.dequeue(timeout=0.5)
+            task = self.queue.dequeue(
+                timeout=0.5
+            )
 
             if task is None:
                 if self._stop_event.is_set():
                     return
+
                 continue
 
             started = time.monotonic()
 
             try:
-                self._transition_to_running(task)
+                # =================================================
+                # RUNNING
+                # =================================================
+
+                self._transition_to_running(
+                    task
+                )
 
                 self._log(
                     level="INFO",
@@ -1216,55 +1342,65 @@ class WorkerPool:
                     task=task,
                 )
 
-                result = self._invoke_handler(task)
+                # =================================================
+                # Execute
+                # =================================================
 
-                # -------------------------------------------------
-                # Compatibility:
-                # 老版本 handler 可能直接返回 True / False。
-                # -------------------------------------------------
+                result = self._invoke_handler(
+                    task
+                )
 
-                if isinstance(result, bool):
-                    if result:
-                        result = TaskExecutionResult.success_result()
-                    else:
-                        result = TaskExecutionResult.failure_result(
-                            "Task handler returned False"
-                        )
-
-                if not isinstance(result, TaskExecutionResult):
+                if not isinstance(
+                    result,
+                    TaskExecutionResult,
+                ):
                     raise TypeError(
-                        "Task handler must return TaskExecutionResult "
-                        f"or bool, got {type(result).__name__}"
+                        "Task handler must return "
+                        "TaskExecutionResult or bool, "
+                        f"got {type(result).__name__}"
                     )
 
-                # -------------------------------------------------
-                # Success
-                # -------------------------------------------------
+                # =================================================
+                # SUCCESS
+                # =================================================
 
                 if result.success:
-                    self._mark_success(task)
+
+                    self._mark_success(
+                        task
+                    )
 
                     self._log(
                         level="INFO",
                         event="task_success",
                         task=task,
-                        duration=time.monotonic() - started,
+                        duration=(
+                            time.monotonic()
+                            - started
+                        ),
                     )
 
                     continue
 
-                # -------------------------------------------------
-                # Retry
-                # -------------------------------------------------
+                # =================================================
+                # RETRY
+                # =================================================
 
                 if result.retry:
-                    error = result.error or "Task requested retry"
+
+                    error = (
+                        result.error
+                        or "Task requested retry"
+                    )
 
                     if self._prepare_retry(
                         task,
                         error=error,
                     ):
-                        self.queue.enqueue(task)
+
+                        self.queue.enqueue(
+                            task
+                        )
 
                         self._log(
                             level="WARNING",
@@ -1275,7 +1411,8 @@ class WorkerPool:
 
                         continue
 
-                    # Retry budget exhausted
+                    # Retry exhausted.
+
                     self._mark_failed(
                         task,
                         error,
@@ -1290,9 +1427,9 @@ class WorkerPool:
 
                     continue
 
-                # -------------------------------------------------
-                # Permanent failure
-                # -------------------------------------------------
+                # =================================================
+                # PERMANENT FAILURE
+                # =================================================
 
                 self._mark_failed(
                     task,
@@ -1307,18 +1444,21 @@ class WorkerPool:
                 )
 
             except Exception as exc:
+
                 error_message = str(exc)
 
-                # Handler exception is treated as a retryable worker failure
-                # while retry budget remains.
-                #
-                # This is required for transient worker-level failures such as
-                # temporary network errors, service interruptions, etc.
+                # =================================================
+                # Worker exception -> retry
+                # =================================================
+
                 if self._prepare_retry(
                     task,
                     error=error_message,
                 ):
-                    self.queue.enqueue(task)
+
+                    self.queue.enqueue(
+                        task
+                    )
 
                     self._log(
                         level="WARNING",
@@ -1329,7 +1469,10 @@ class WorkerPool:
 
                     continue
 
-                # Retry budget exhausted.
+                # =================================================
+                # Retry exhausted
+                # =================================================
+
                 self._mark_failed(
                     task,
                     error_message,
@@ -1343,19 +1486,9 @@ class WorkerPool:
                 )
 
             finally:
-                # -------------------------------------------------
-                # IMPORTANT:
-                #
-                # 每一次成功 dequeue() 都必须 exactly once
-                # 调用 task_done()。
-                #
-                # 如果 retry：
-                #
-                #   原任务 dequeue -> task_done()
-                #   retry enqueue -> 新的 unfinished_tasks
-                #
-                # 两者正好抵消。
-                # -------------------------------------------------
+
+                # Every successful dequeue must have exactly one
+                # matching task_done().
                 self.queue.task_done()
 
 class StructuredLogger:

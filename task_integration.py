@@ -10,14 +10,13 @@ This module provides:
 
 import json
 import os
-from collections.abc import Callable
-from pathlib import Path
 import tempfile
 import threading
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from task_system import (
-    ErrorClassification,
     RetryPolicy,
     TaskExecutionResult,
 )
@@ -268,10 +267,10 @@ class JSONFileTaskExecutor:
 
     def create_task_handler(self) -> Callable:
         """
-        Create a business-level task handler.
+        Create the business-level translation handler.
 
-        This layer decides whether an error is retryable.
-        WorkerPool only applies the retry budget.
+        The handler decides whether an error is retryable.
+        WorkerPool controls the retry budget.
         """
 
         def handler(
@@ -280,16 +279,24 @@ class JSONFileTaskExecutor:
         ):
             task_id = chapter_task.task_id
 
-            para = self.task_by_id.get(task_id)
+            para = self.task_by_id.get(
+                task_id
+            )
 
             if para is None:
-                error = f"Paragraph not found: {task_id}"
+                error = (
+                    f"Paragraph not found: "
+                    f"{task_id}"
+                )
 
                 chapter_task.error = error
 
-                return TaskExecutionResult.failure_result(error)
+                return TaskExecutionResult.failure_result(
+                    error
+                )
 
             try:
+
                 result = translate_paragraph(
                     para.original_text,
                     self.translator,
@@ -304,27 +311,33 @@ class JSONFileTaskExecutor:
                 return TaskExecutionResult.success_result()
 
             except Exception as exc:
+
                 error = str(exc)
 
                 chapter_task.error = error
 
-                retry_count = int(
-                    getattr(
-                        chapter_task,
-                        "retry_count",
-                        0,
+                # Business-level retry decision.
+                should_retry = (
+                    self.retry_policy.should_retry(
+                        error,
+                        int(
+                            getattr(
+                                chapter_task,
+                                "retry_count",
+                                0,
+                            )
+                        ),
                     )
                 )
 
-                should_retry = self.retry_policy.should_retry(
-                    error,
-                    retry_count,
-                )
-
                 if should_retry:
-                    return TaskExecutionResult.retry_result(error)
+                    return TaskExecutionResult.retry_result(
+                        error
+                    )
 
-                return TaskExecutionResult.failure_result(error)
+                return TaskExecutionResult.failure_result(
+                    error
+                )
 
         return handler
 
