@@ -1,6 +1,8 @@
-from threading import Lock
 from itertools import cycle
+from threading import Lock
+
 from openai import OpenAI
+
 
 class ClientPool:
     def __init__(self, clients_config):

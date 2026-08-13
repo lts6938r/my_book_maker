@@ -1,7 +1,7 @@
-import re
-import backoff
 import logging
-from copy import copy
+import re
+
+import backoff
 
 logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger(__name__)

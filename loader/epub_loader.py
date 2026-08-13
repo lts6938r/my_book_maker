@@ -1,12 +1,13 @@
+import json
 import os
 import pickle
 import string
 import sys
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import copy
 from pathlib import Path
-import traceback
-from threading import Lock, Event
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Event, Lock
 
 from bs4 import BeautifulSoup as bs
 from bs4 import Tag
@@ -15,11 +16,9 @@ from ebooklib import ITEM_DOCUMENT, epub
 from rich import print
 from tqdm import tqdm
 
-from .utils import num_tokens_from_text, prompt_config_to_kwargs
-
 from .base_loader import BaseBookLoader
 from .helper import EPUBBookLoaderHelper, is_text_link
-import json
+from .utils import num_tokens_from_text, prompt_config_to_kwargs
 
 # Fallback text when a paragraph cannot be translated due to content inspection
 TRANSLATION_FAILED_TEXT = "当前段落内容翻译失败"

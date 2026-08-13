@@ -1,15 +1,16 @@
-import re
-import threading
-import time
 import os
+import re
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from os import environ
 from threading import Lock
-import traceback
-from .client_pool import ClientPool
+
 from openai import RateLimitError
 from rich import print
+
 from .base_translator import Base
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from .client_pool import ClientPool
 
 config = {
     "translator": {
@@ -121,7 +122,6 @@ class OpenaiAPI(Base):
 
         # Try each client in the pool once; if a client fails or returns an unexpected
         # response, move on to the next client instead of raising immediately.
-        last_exception = None
         while attempt_count < max_attempts:
             try:
                 client_info = self.client_pool.get_client()  # Get the next client and its model from the pool
@@ -143,7 +143,7 @@ class OpenaiAPI(Base):
             except Exception as e:
                 print(f"[Error] Failed to create chat completion: {e}")
                 traceback.print_exc()
-                raise e
+                raise
         raise Exception("All clients in the pool failed to process the request.")
 
     def get_translation(self, text):
@@ -167,10 +167,8 @@ class OpenaiAPI(Base):
         content = None
         try:
             choices = getattr(completion, "choices", None)
-            if not choices:
-                # maybe dict-like
-                if isinstance(completion, dict):
-                    choices = completion.get("choices")
+            if not choices and isinstance(completion, dict):
+                choices = completion.get("choices")
 
             if choices and len(choices) > 0:
                 first = choices[0]
@@ -214,7 +212,6 @@ class OpenaiAPI(Base):
                 self.context_translated_list.pop(0)
 
     def translate(self, text, needprint=True):
-        start_time = time.time()
         if needprint:
             print(re.sub("\n{3,}", "\n\n", text))
 
