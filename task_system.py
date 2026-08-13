@@ -74,6 +74,20 @@ class Task:
     retry_count: int = 0
     chapter_ids: list[str] = field(default_factory=list)
 
+    def create_translation_task(
+        task_id: str,
+        book_id: str,
+        total_chapters: int,
+    ):
+        task = Task(
+            task_id=task_id,
+            book_id=book_id,
+            total_chapters=total_chapters,
+            status=TaskStatus.PENDING,
+        )
+
+        return task
+
     def transition_to(self, new_status: TaskStatus) -> None:
         if not TaskStateMachine.can_transition(self.status, new_status):
             raise ValueError(
@@ -198,9 +212,8 @@ class ChapterTask:
             set(),
         ):
             raise ValueError(
-                "Invalid chapter state transition: "
-                f"{self.status.value} -> "
-                f"{new_status.value}"
+                f"Invalid chapter state transition: "
+                f"{self.status.value} -> {new_status.value}"
             )
 
         now = datetime.now(UTC)
@@ -768,55 +781,61 @@ class IdempotentResultStore:
 
 
 from queue import Empty, Queue
+from typing import TypeVar
+
+T = TypeVar("T")
 
 
-class TaskQueue:
-    """Thread-safe blocking FIFO task queue."""
+class TaskQueue[T]:
+    """
+    Thread-safe blocking FIFO queue.
 
-    # WorkerPool shutdown 时使用的特殊唤醒对象。
-    # 它不是一个真正的 Task。
+    The queue contains runtime execution units.
+
+    In the current architecture:
+        T = ChapterTask
+    """
+
     _WAKE_SENTINEL = object()
 
     def __init__(self) -> None:
-        self._queue: Queue[Task | object] = Queue()
+        self._queue: Queue[T | object] = Queue()
 
-    def enqueue(self, task: Task) -> None:
+    def enqueue(self, task: T) -> None:
         """
-        Add a real task to the queue.
+        Add a real runtime task.
         """
         self._queue.put(task)
 
-    def dequeue(self, timeout: float = 0.5) -> Task | None:
+    def dequeue(
+        self,
+        timeout: float = 0.5,
+    ) -> T | None:
         """
-        Get a real task from the queue.
+        Get a real task.
 
-        Wake-up sentinels are consumed internally and returned as None.
+        Shutdown sentinels are consumed internally and
+        returned as None.
         """
-
         try:
             item = self._queue.get(timeout=timeout)
+
         except Empty:
             return None
 
         if item is self._WAKE_SENTINEL:
-            # wake_workers() 放入的只是唤醒信号。
-            #
-            # 它同样占用了 Queue 的 unfinished_tasks，
-            # 因此必须在这里 task_done()。
             self._queue.task_done()
             return None
 
         return item  # type: ignore[return-value]
 
-    def wake_workers(self, count: int = 1) -> None:
+    def wake_workers(
+        self,
+        count: int = 1,
+    ) -> None:
         """
-        Wake blocked workers.
-
-        This does NOT enqueue real tasks.
-        It only inserts sentinel objects so that blocked dequeue()
-        calls return.
+        Wake blocked workers without enqueueing real work.
         """
-
         count = max(0, int(count))
 
         for _ in range(count):
@@ -824,20 +843,25 @@ class TaskQueue:
 
     def task_done(self) -> None:
         """
-        Mark one real queued task as completed.
+        Mark one real task as completed.
         """
         self._queue.task_done()
 
-    def join(self, timeout: float | None = None) -> bool:
+    def join(
+        self,
+        timeout: float | None = None,
+    ) -> bool:
         """
-        Wait until all queued work has been marked done.
+        Wait until all queued items have been marked done.
         """
-
         if timeout is None:
             self._queue.join()
             return True
 
-        deadline = time.monotonic() + max(0.0, timeout)
+        deadline = time.monotonic() + max(
+            0.0,
+            timeout,
+        )
 
         while self._queue.unfinished_tasks > 0:
             remaining = deadline - time.monotonic()
@@ -845,29 +869,25 @@ class TaskQueue:
             if remaining <= 0:
                 return False
 
-            time.sleep(min(0.05, remaining))
+            time.sleep(
+                min(
+                    0.05,
+                    remaining,
+                )
+            )
 
         return True
 
     def size(self) -> int:
         """
-        Number of real queued tasks.
+        Number of currently queued items.
 
-        Wake sentinels are intentionally excluded.
+        Sentinel values are only inserted during shutdown.
         """
-
-        # queue.Queue 没有官方 API 可以直接区分 sentinel。
-        # 这里不建议继续使用 qsize() 来做业务判断。
-        #
-        # 如果当前项目只要求普通任务数量，这个实现可以继续返回
-        # qsize()，因为 wake sentinel 只在 shutdown 阶段出现。
         return self._queue.qsize()
 
     def is_empty(self) -> bool:
         return self._queue.empty()
-
-
-from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
@@ -942,7 +962,10 @@ class WorkerPool:
         max_retries: int = 3,
         logger: StructuredLogger | None = None,
         retry_policy: RetryPolicy | None = None,
-        on_task_update: Callable[[Task], None] | None = None,
+        on_task_started: Callable[[object], None] | None = None,
+        on_task_retry: Callable[[object, str | None], None] | None = None,
+        on_task_success: Callable[[object], None] | None = None,
+        on_task_failed: Callable[[object, str | None], None] | None = None,
     ):
         self.queue = queue
         self.worker_count = max(1, int(worker_count))
@@ -951,9 +974,15 @@ class WorkerPool:
         self.task_handler = task_handler or self._default_task_handler
 
         self.logger = logger
+
         self.retry_policy = retry_policy or RetryPolicy(max_retries=self.max_retries)
 
-        self._threads: list[threading.Thread] = []
+        self.on_task_started = on_task_started
+        self.on_task_retry = on_task_retry
+        self.on_task_success = on_task_success
+        self.on_task_failed = on_task_failed
+
+        self._threads = []
         self._stop_event = threading.Event()
 
         self._started = False
@@ -965,7 +994,6 @@ class WorkerPool:
         self._success_count = 0
         self._failed_count = 0
         self._retry_count = 0
-        self.on_task_update = on_task_update
 
     def _notify_task_update(
         self,
@@ -1315,9 +1343,7 @@ class WorkerPool:
     def _worker_loop(self) -> None:
 
         while True:
-            task = self.queue.dequeue(
-                timeout=0.5
-            )
+            task = self.queue.dequeue(timeout=0.5)
 
             if task is None:
                 if self._stop_event.is_set():
@@ -1332,10 +1358,9 @@ class WorkerPool:
                 # RUNNING
                 # =================================================
 
-                self._transition_to_running(
-                    task
-                )
-
+                self._transition_to_running(task)
+                if self.on_task_started is not None:
+                    self.on_task_started(task)
                 self._log(
                     level="INFO",
                     event="task_started",
@@ -1346,9 +1371,7 @@ class WorkerPool:
                 # Execute
                 # =================================================
 
-                result = self._invoke_handler(
-                    task
-                )
+                result = self._invoke_handler(task)
 
                 if not isinstance(
                     result,
@@ -1365,19 +1388,14 @@ class WorkerPool:
                 # =================================================
 
                 if result.success:
-
-                    self._mark_success(
-                        task
-                    )
-
+                    self._mark_success(task)
+                    if self.on_task_success is not None:
+                        self.on_task_success(task)
                     self._log(
                         level="INFO",
                         event="task_success",
                         task=task,
-                        duration=(
-                            time.monotonic()
-                            - started
-                        ),
+                        duration=(time.monotonic() - started),
                     )
 
                     continue
@@ -1387,20 +1405,19 @@ class WorkerPool:
                 # =================================================
 
                 if result.retry:
-
-                    error = (
-                        result.error
-                        or "Task requested retry"
-                    )
+                    error = result.error or "Task requested retry"
 
                     if self._prepare_retry(
                         task,
                         error=error,
                     ):
+                        if self.on_task_retry is not None:
+                            self.on_task_retry(
+                                task,
+                                error,
+                            )
 
-                        self.queue.enqueue(
-                            task
-                        )
+                        self.queue.enqueue(task)
 
                         self._log(
                             level="WARNING",
@@ -1417,7 +1434,11 @@ class WorkerPool:
                         task,
                         error,
                     )
-
+                    if self.on_task_failed is not None:
+                        self.on_task_failed(
+                            task,
+                            error,
+                        )
                     self._log(
                         level="ERROR",
                         event="task_failed_retry_exhausted",
@@ -1435,7 +1456,11 @@ class WorkerPool:
                     task,
                     result.error,
                 )
-
+                if self.on_task_failed is not None:
+                    self.on_task_failed(
+                        task,
+                        error,
+                    )
                 self._log(
                     level="ERROR",
                     event="task_failed",
@@ -1444,7 +1469,6 @@ class WorkerPool:
                 )
 
             except Exception as exc:
-
                 error_message = str(exc)
 
                 # =================================================
@@ -1455,10 +1479,12 @@ class WorkerPool:
                     task,
                     error=error_message,
                 ):
-
-                    self.queue.enqueue(
-                        task
-                    )
+                    if self.on_task_retry is not None:
+                        self.on_task_retry(
+                            task,
+                            error,
+                        )
+                    self.queue.enqueue(task)
 
                     self._log(
                         level="WARNING",
@@ -1477,7 +1503,11 @@ class WorkerPool:
                     task,
                     error_message,
                 )
-
+                if self.on_task_failed is not None:
+                    self.on_task_failed(
+                        task,
+                        error,
+                    )
                 self._log(
                     level="ERROR",
                     event="worker_exception",
@@ -1486,10 +1516,10 @@ class WorkerPool:
                 )
 
             finally:
-
                 # Every successful dequeue must have exactly one
                 # matching task_done().
                 self.queue.task_done()
+
 
 class StructuredLogger:
     """Minimal structured logger for task lifecycle observability."""

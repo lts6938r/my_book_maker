@@ -11,19 +11,22 @@ class SQLiteDatabase:
     SQLite database infrastructure.
 
     Responsibilities:
-    - create/open SQLite database
-    - configure SQLite connection
-    - initialize schema
-    - provide transactional connections
+        - create/open SQLite database
+        - configure SQLite connection
+        - initialize schema
+        - provide transactional connections
 
-    Every database operation gets its own SQLite connection.
-    This keeps SQLite connections isolated from WorkerPool threads.
+    Every operation gets its own SQLite connection so that
+    WorkerPool threads do not share sqlite3.Connection objects.
     """
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
 
     def initialize(self) -> None:
+        """
+        Create database directory and initialize schema.
+        """
         self.path.parent.mkdir(
             parents=True,
             exist_ok=True,
@@ -36,6 +39,11 @@ class SQLiteDatabase:
     def connection(
         self,
     ) -> Generator[sqlite3.Connection, None, None]:
+        """
+        Open an independent SQLite connection.
+
+        Each call creates a new connection.
+        """
         connection = sqlite3.connect(
             self.path,
             timeout=30.0,
@@ -104,6 +112,7 @@ class SQLiteDatabase:
                 chapter_ids TEXT
             );
 
+
             CREATE TABLE IF NOT EXISTS chapters (
                 chapter_id TEXT PRIMARY KEY,
 
@@ -137,6 +146,7 @@ class SQLiteDatabase:
                 )
             );
 
+
             CREATE TABLE IF NOT EXISTS task_attempts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
 
@@ -165,20 +175,22 @@ class SQLiteDatabase:
                     ON DELETE CASCADE
             );
 
+
             CREATE INDEX IF NOT EXISTS idx_tasks_status
                 ON tasks(status);
 
-            CREATE INDEX IF NOT EXISTS idx_tasks_book_id
-                ON tasks(book_id);
 
             CREATE INDEX IF NOT EXISTS idx_chapters_task_id
                 ON chapters(task_id);
 
+
             CREATE INDEX IF NOT EXISTS idx_chapters_status
                 ON chapters(status);
 
+
             CREATE INDEX IF NOT EXISTS idx_attempts_task_id
                 ON task_attempts(task_id);
+
 
             CREATE INDEX IF NOT EXISTS idx_attempts_chapter_id
                 ON task_attempts(chapter_id);

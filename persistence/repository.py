@@ -36,9 +36,150 @@ class TaskRepository:
     ):
         self.database = database
 
-    # =========================================================
-    # Timestamp
-    # =========================================================
+    def update_chapter_progress(
+        self,
+        task_id: str,
+        *,
+        completed_chapters: int | None = None,
+        failed_chapters: int | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """
+        Update top-level TranslationTask progress.
+        """
+        values: list[Any] = []
+        assignments: list[str] = []
+
+        if completed_chapters is not None:
+            assignments.append("completed_chapters = ?")
+            values.append(completed_chapters)
+
+        if failed_chapters is not None:
+            assignments.append("failed_chapters = ?")
+            values.append(failed_chapters)
+
+        if error is not None:
+            assignments.append("error = ?")
+            values.append(error)
+
+        if not assignments:
+            return False
+
+        assignments.append("updated_at = ?")
+        values.append(datetime.now(UTC).isoformat())
+
+        values.append(task_id)
+
+        sql = f"""
+                UPDATE tasks
+                SET
+                    {", ".join(assignments)}
+                WHERE task_id = ?
+            """
+
+        with self.database.connection() as connection:
+            cursor = connection.execute(
+                sql,
+                values,
+            )
+
+        return cursor.rowcount == 1
+
+    def get_chapter_counts(
+        self,
+        task_id: str,
+    ) -> dict[str, int]:
+        """
+        Calculate chapter progress from the chapters table.
+        """
+        with self.database.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(
+                        CASE
+                            WHEN status = 'SUCCESS'
+                            THEN 1
+                            ELSE 0
+                        END
+                    ) AS completed,
+                    SUM(
+                        CASE
+                            WHEN status = 'FAILED'
+                            THEN 1
+                            ELSE 0
+                        END
+                    ) AS failed
+                FROM chapters
+                WHERE task_id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+
+        return {
+            "total": int(row["total"] or 0),
+            "completed": int(row["completed"] or 0),
+            "failed": int(row["failed"] or 0),
+        }
+
+    def refresh_task_progress(
+        self,
+        task_id: str,
+    ) -> bool:
+        """
+        Synchronize top-level Task progress from chapters.
+        """
+        counts = self.get_chapter_counts(task_id)
+
+        total = counts["total"]
+        completed = counts["completed"]
+        failed = counts["failed"]
+
+        if failed > 0:
+            status = "FAILED"
+
+        elif total > 0 and completed == total:
+            status = "SUCCESS"
+
+        else:
+            status = "RUNNING"
+
+        now = datetime.now(UTC).isoformat()
+
+        with self.database.connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE tasks
+                SET
+                    total_chapters = ?,
+                    completed_chapters = ?,
+                    failed_chapters = ?,
+                    status = ?,
+                    updated_at = ?,
+                    finished_at = CASE
+                        WHEN ? IN (
+                            'SUCCESS',
+                            'FAILED'
+                        )
+                        THEN ?
+                        ELSE finished_at
+                    END
+                WHERE task_id = ?
+                """,
+                (
+                    total,
+                    completed,
+                    failed,
+                    status,
+                    now,
+                    status,
+                    now,
+                    task_id,
+                ),
+            )
+
+        return cursor.rowcount == 1
 
     # =========================================================
     # Timestamp
@@ -847,7 +988,16 @@ class TaskRepository:
 
 class ChapterRepository:
     """
-    Persistence operations for translation chapters.
+    Persistence boundary for ChapterTask.
+
+    Responsibilities:
+        - create chapter records
+        - update chapter state
+        - update retry count
+        - recover chapter state
+        - record execution attempts
+
+    This class does NOT execute translation tasks.
     """
 
     def __init__(
@@ -856,44 +1006,81 @@ class ChapterRepository:
     ):
         self.database = database
 
+    # =========================================================
+    # Timestamp
+    # =========================================================
+
+    @staticmethod
+    def _timestamp(
+        value: Any = None,
+    ) -> str:
+        if value is None:
+            return datetime.now(UTC).isoformat()
+
+        if isinstance(value, datetime):
+            return value.isoformat()
+
+        return str(value)
+
+    # =========================================================
+    # Create
+    # =========================================================
+
     def create(
         self,
+        task: ChapterTask,
         *,
-        chapter_id: str,
-        task_id: str,
-        chapter_index: int,
-        status: str = "PENDING",
+        chapter_index: int = 0,
         source_hash: str | None = None,
         result_path: str | None = None,
-    ) -> None:
-        now = utc_now().isoformat()
+    ) -> bool:
+        """
+        Create a chapter record.
+
+        INSERT OR IGNORE provides basic idempotency.
+        """
+        now = self._timestamp(task.updated_at)
 
         with self.database.connection() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
-                INSERT INTO chapters (
+                INSERT OR IGNORE INTO chapters (
                     chapter_id,
                     task_id,
                     chapter_index,
                     status,
+                    retry_count,
                     source_hash,
                     result_path,
+                    error,
                     created_at,
-                    updated_at
+                    updated_at,
+                    started_at,
+                    finished_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    chapter_id,
-                    task_id,
+                    task.chapter_id,
+                    task.task_id,
                     chapter_index,
-                    status,
+                    task.status.value,
+                    task.retry_count,
                     source_hash,
                     result_path,
+                    task.error,
                     now,
                     now,
+                    self._timestamp(task.started_at) if task.started_at else None,
+                    self._timestamp(task.finished_at) if task.finished_at else None,
                 ),
             )
+
+            return cursor.rowcount == 1
+
+    # =========================================================
+    # Read
+    # =========================================================
 
     def get(
         self,
@@ -931,60 +1118,50 @@ class ChapterRepository:
 
         return [dict(row) for row in rows]
 
-    def get_by_status(
+    def get_runnable(
         self,
-        status: str,
     ) -> list[dict[str, Any]]:
         with self.database.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT *
                 FROM chapters
-                WHERE status = ?
-                ORDER BY created_at ASC
-                """,
-                (status,),
-            ).fetchall()
-
-        return [dict(row) for row in rows]
-
-    def get_completed(
-        self,
-        task_id: str,
-    ) -> list[dict[str, Any]]:
-        with self.database.connection() as connection:
-            rows = connection.execute(
+                WHERE status IN (
+                    'PENDING',
+                    'RETRYING'
+                )
+                ORDER BY task_id ASC, chapter_index ASC
                 """
-                SELECT *
-                FROM chapters
-                WHERE
-                    task_id = ?
-                    AND status = 'SUCCESS'
-                ORDER BY chapter_index ASC
-                """,
-                (task_id,),
             ).fetchall()
 
         return [dict(row) for row in rows]
 
-    def transition(
+    # =========================================================
+    # State
+    # =========================================================
+
+    def update_status(
         self,
-        *,
         chapter_id: str,
-        from_status: str,
-        to_status: str,
+        status: ChapterTaskStatus | str,
+        *,
+        error: str | None = None,
     ) -> bool:
-        now = utc_now().isoformat()
+        status_value = (
+            status.value if isinstance(status, ChapterTaskStatus) else str(status)
+        )
 
-        started_at = now if to_status == "RUNNING" else None
+        now = datetime.now(UTC).isoformat()
+
+        started_at = now if status_value == ChapterTaskStatus.RUNNING.value else None
 
         finished_at = (
             now
-            if to_status
+            if status_value
             in {
-                "SUCCESS",
-                "FAILED",
-                "CANCELLED",
+                ChapterTaskStatus.SUCCESS.value,
+                ChapterTaskStatus.FAILED.value,
+                ChapterTaskStatus.CANCELLED.value,
             }
             else None
         )
@@ -995,6 +1172,7 @@ class ChapterRepository:
                 UPDATE chapters
                 SET
                     status = ?,
+                    error = COALESCE(?, error),
                     updated_at = ?,
                     started_at = COALESCE(
                         ?,
@@ -1004,43 +1182,42 @@ class ChapterRepository:
                         ?,
                         finished_at
                     )
-                WHERE
-                    chapter_id = ?
-                    AND status = ?
+                WHERE chapter_id = ?
                 """,
                 (
-                    to_status,
+                    status_value,
+                    error,
                     now,
                     started_at,
                     finished_at,
                     chapter_id,
-                    from_status,
                 ),
             )
 
             return cursor.rowcount == 1
 
+    # =========================================================
+    # Retry
+    # =========================================================
+
     def increment_retry(
         self,
-        *,
         chapter_id: str,
         error: str | None = None,
     ) -> int:
-        now = utc_now().isoformat()
-
         with self.database.connection() as connection:
             connection.execute(
                 """
                 UPDATE chapters
                 SET
                     retry_count = retry_count + 1,
-                    error = ?,
+                    error = COALESCE(?, error),
                     updated_at = ?
                 WHERE chapter_id = ?
                 """,
                 (
                     error,
-                    now,
+                    datetime.now(UTC).isoformat(),
                     chapter_id,
                 ),
             )
@@ -1059,93 +1236,155 @@ class ChapterRepository:
 
         return int(row["retry_count"])
 
-    def save_result(
+    # =========================================================
+    # Result
+    # =========================================================
+
+    def update_result(
         self,
-        *,
         chapter_id: str,
-        result_path: str,
+        *,
+        result_path: str | None = None,
         source_hash: str | None = None,
-    ) -> None:
+    ) -> bool:
+        assignments = [
+            "updated_at = ?",
+        ]
+
+        values: list[Any] = [
+            datetime.now(UTC).isoformat(),
+        ]
+
+        if result_path is not None:
+            assignments.append("result_path = ?")
+            values.append(result_path)
+
+        if source_hash is not None:
+            assignments.append("source_hash = ?")
+            values.append(source_hash)
+
+        values.append(chapter_id)
+
+        sql = f"""
+            UPDATE chapters
+            SET
+                {", ".join(assignments)}
+            WHERE chapter_id = ?
+        """
+
         with self.database.connection() as connection:
-            connection.execute(
+            cursor = connection.execute(
+                sql,
+                values,
+            )
+
+        return cursor.rowcount == 1
+
+    # =========================================================
+    # Recovery
+    # =========================================================
+
+    def recover_running(
+        self,
+    ) -> int:
+        """
+        Recover interrupted chapter tasks.
+
+        RUNNING -> RETRYING
+        """
+        now = datetime.now(UTC).isoformat()
+
+        with self.database.connection() as connection:
+            cursor = connection.execute(
                 """
                 UPDATE chapters
                 SET
-                    result_path = ?,
-                    source_hash = COALESCE(
-                        ?,
-                        source_hash
-                    ),
+                    status = 'RETRYING',
                     updated_at = ?
-                WHERE chapter_id = ?
+                WHERE status = 'RUNNING'
                 """,
-                (
-                    result_path,
-                    source_hash,
-                    utc_now().isoformat(),
-                    chapter_id,
-                ),
+                (now,),
             )
 
-    def set_error(
+        return cursor.rowcount
+
+    # =========================================================
+    # Attempts
+    # =========================================================
+
+    def create_attempt(
         self,
         *,
+        task_id: str,
         chapter_id: str,
-        error: str | None,
-    ) -> None:
+        attempt: int,
+        worker_id: str,
+        status: str,
+        error: str | None = None,
+    ) -> int:
+        now = datetime.now(UTC).isoformat()
+
         with self.database.connection() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
-                UPDATE chapters
-                SET
-                    error = ?,
-                    updated_at = ?
-                WHERE chapter_id = ?
+                INSERT INTO task_attempts (
+                    task_id,
+                    chapter_id,
+                    attempt,
+                    worker_id,
+                    status,
+                    error,
+                    started_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    error,
-                    utc_now().isoformat(),
+                    task_id,
                     chapter_id,
+                    attempt,
+                    worker_id,
+                    status,
+                    error,
+                    now,
                 ),
             )
 
-    def get_recoverable(
+            return int(cursor.lastrowid)
+
+    def get_by_id(
         self,
-        task_id: str | None = None,
-    ) -> list[dict[str, Any]]:
+        chapter_id: str,
+    ) -> dict[str, Any] | None:
+        return self.get(chapter_id)
+
+    def finish_attempt(
+        self,
+        attempt_id: int,
+        *,
+        status: str,
+        error: str | None = None,
+    ) -> bool:
+        now = datetime.now(UTC).isoformat()
+
         with self.database.connection() as connection:
-            if task_id is None:
-                rows = connection.execute(
-                    """
-                    SELECT *
-                    FROM chapters
-                    WHERE status IN (
-                        'PENDING',
-                        'RETRYING',
-                        'RUNNING'
-                    )
-                    ORDER BY created_at ASC
-                    """
-                ).fetchall()
+            cursor = connection.execute(
+                """
+                UPDATE task_attempts
+                SET
+                    status = ?,
+                    error = COALESCE(?, error),
+                    finished_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    error,
+                    now,
+                    attempt_id,
+                ),
+            )
 
-            else:
-                rows = connection.execute(
-                    """
-                    SELECT *
-                    FROM chapters
-                    WHERE
-                        task_id = ?
-                        AND status IN (
-                            'PENDING',
-                            'RETRYING',
-                            'RUNNING'
-                        )
-                    ORDER BY chapter_index ASC
-                    """,
-                    (task_id,),
-                ).fetchall()
-
-        return [dict(row) for row in rows]
+        return cursor.rowcount == 1
 
 
 class AttemptRepository:

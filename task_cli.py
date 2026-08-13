@@ -1,15 +1,19 @@
 import os
+import threading
 from pathlib import Path
 
 from persistence.database import SQLiteDatabase
-from persistence.repository import TaskRepository
-from task_integration import JSONFileTaskExecutor
+from persistence.repository import ChapterRepository, TaskRepository
 from persistence.startup import TaskStartup
+from task_integration import JSONFileTaskExecutor
 from task_system import (
     ChapterTask,
     ChapterTaskStatus,
     RetryPolicy,
+    Task,
+    TaskExecutionResult,
     TaskQueue,
+    TaskStatus,
     WorkerPool,
 )
 
@@ -21,53 +25,31 @@ def cmd_translate(
     language,
     args,
 ):
-    """
-    Translate JSON files with persistent task state.
-
-    Each JSON file gets:
-        - independent TaskQueue
-        - independent WorkerPool
-        - independent executor
-        - persistent ChapterTask records
-
-    SQLite survives process restart.
-    """
-
     json_dir = args.translate_json_dir
 
-    if not os.path.isdir(json_dir):
-        raise FileNotFoundError(
-            f"JSON directory does not exist: "
-            f"{json_dir}"
-        )
+    print(f"[Task CLI] Translating JSON files in {json_dir} using WorkerPool")
 
     # =========================================================
-    # Database
+    # 1. Initialize SQLite
     # =========================================================
 
-    database = SQLiteDatabase(
-        "tasks.db"
-    )
+    database = SQLiteDatabase("tasks.db")
 
     database.initialize()
 
-    repository = TaskRepository(
-        database
-    )
+    repository = TaskRepository(database)
+
+    chapter_repository = ChapterRepository(database)
 
     # =========================================================
-    # Find JSON files
+    # 2. Find chapters
     # =========================================================
 
-    json_files: list[str] = []
+    json_files = []
 
-    for root, _, files in os.walk(
-        json_dir
-    ):
+    for root, _, files in os.walk(json_dir):
         for filename in files:
-            if filename.lower().endswith(
-                ".json"
-            ):
+            if filename.endswith(".json"):
                 json_files.append(
                     os.path.join(
                         root,
@@ -75,353 +57,344 @@ def cmd_translate(
                     )
                 )
 
-    json_files.sort()
-
     if not json_files:
-        print(
-            f"[Task CLI] No JSON files found "
-            f"in {json_dir}"
-        )
+        print(f"[Task CLI] No JSON files found in {json_dir}")
         return
 
-    print(
-        f"[Task CLI] Found "
-        f"{len(json_files)} JSON files."
+    json_files.sort()
+
+    print(f"[Task CLI] Found {len(json_files)} JSON files.")
+
+    # =========================================================
+    # 3. Top-level TranslationTask
+    # =========================================================
+
+    book_path = Path(args.book_name)
+
+    task_id = f"{book_path.stem}:{language}"
+
+    book_id = book_path.stem
+
+    # ---------------------------------------------------------
+    # Create top-level Task if it does not exist.
+    # ---------------------------------------------------------
+
+    existing = repository.get(task_id)
+
+    if existing is None:
+        task = Task(
+            task_id=task_id,
+            book_id=book_id,
+            total_chapters=len(json_files),
+            status=TaskStatus.PENDING,
+        )
+
+        repository.save_task(task)
+
+    else:
+        print(f"[Task CLI] Resuming existing task: {task_id}")
+
+    # =========================================================
+    # 4. Recover persisted state
+    # =========================================================
+
+    queue = TaskQueue()
+
+    startup = TaskStartup(
+        repository=repository,
+        chapter_repository=chapter_repository,
+        queue=queue,
     )
 
+    recovered = startup.recover()
+
+    print(f"[Task CLI] Recovered {recovered} persisted tasks.")
+
     # =========================================================
-    # Process each JSON file
+    # 5. Register chapters
     # =========================================================
 
-    for json_file in json_files:
+    executors = {}
 
+    for chapter_index, json_file in enumerate(json_files):
         chapter_id = str(
-            Path(json_file)
-            .relative_to(
-                Path(json_dir)
-            )
-            .with_suffix("")
+            Path(json_file).relative_to(Path(json_dir)).with_suffix("")
         ).replace(
             os.sep,
             "/",
-        )
-
-        print(
-            f"\n[Task CLI] Processing: "
-            f"{chapter_id}"
-        )
-
-        retry_policy = RetryPolicy(
-            max_retries=args.retry_count,
-            base_delay=1.0,
-            max_delay=30.0,
         )
 
         executor = JSONFileTaskExecutor(
             json_path=json_file,
             translator=translate_model,
             language=language,
+            task_id=task_id,
             chapter_id=chapter_id,
-            retry_policy=retry_policy,
+            chapter_index=chapter_index,
+            retry_policy=RetryPolicy(
+                max_retries=args.retry_count,
+                base_delay=1.0,
+                max_delay=30.0,
+            ),
+            repository=repository,
+            chapter_repository=chapter_repository,
         )
 
         num_tasks = executor.load_tasks()
 
-        if num_tasks == 0:
+        executors[chapter_id] = executor
+
+        # -----------------------------------------------------
+        # Check persisted chapter
+        # -----------------------------------------------------
+
+        existing_chapter = chapter_repository.get(chapter_id)
+
+        if existing_chapter is not None:
             print(
                 f"[Task CLI] {chapter_id}: "
-                f"nothing to translate."
-            )
-            continue
-
-        # =====================================================
-        # Build expected task IDs
-        # =====================================================
-
-        task_ids = [
-            f"{chapter_id}_{task_para.item_index}"
-            for task_para in executor.tasks
-        ]
-
-        # =====================================================
-        # Queue
-        # =====================================================
-
-        queue = TaskQueue()
-
-        # =====================================================
-        # Recover interrupted tasks
-        #
-        # Only recover THIS JSON file.
-        # =====================================================
-
-        startup = TaskStartup(
-            repository=repository,
-            queue=queue,
-        )
-
-        recovered_count = (
-            startup.recover(
-                task_ids=task_ids
-            )
-        )
-
-        if recovered_count:
-            print(
-                f"[Task CLI] {chapter_id}: "
-                f"recovered "
-                f"{recovered_count} tasks"
-            )
-
-        # =====================================================
-        # Load existing DB state
-        # =====================================================
-
-        persisted_tasks = (
-            repository.get_chapter_tasks(
-                task_ids
-            )
-        )
-
-        persisted_by_id = {
-            task.task_id: task
-            for task in persisted_tasks
-        }
-
-        # =====================================================
-        # Create missing tasks
-        #
-        # Existing SUCCESS tasks are preserved.
-        # =====================================================
-
-        for task_para in executor.tasks:
-
-            task_id = (
-                f"{chapter_id}_"
-                f"{task_para.item_index}"
-            )
-
-            existing = (
-                persisted_by_id.get(
-                    task_id
-                )
-            )
-
-            if existing is None:
-
-                chapter_task = ChapterTask(
-                    task_id=task_id,
-                    chapter_id=chapter_id,
-                    status=(
-                        ChapterTaskStatus.PENDING
-                    ),
-                )
-
-                repository.save_chapter_task(
-                    chapter_task
-                )
-
-                persisted_by_id[
-                    task_id
-                ] = chapter_task
-
-        # =====================================================
-        # Reload runnable tasks
-        #
-        # This includes:
-        #   PENDING
-        #   RETRYING
-        #
-        # It excludes:
-        #   SUCCESS
-        #   FAILED
-        #   CANCELLED
-        # =====================================================
-
-        runnable_tasks = (
-            repository
-            .get_runnable_chapter_tasks(
-                task_ids
-            )
-        )
-
-        if not runnable_tasks:
-
-            print(
-                f"[Task CLI] {chapter_id}: "
-                f"no runnable tasks."
+                f"persisted status="
+                f"{existing_chapter['status']}"
             )
 
             continue
 
-        # =====================================================
-        # IMPORTANT:
-        #
-        # Do not call startup.recover() again here.
-        #
-        # It has already recovered RUNNING -> RETRYING.
-        # =====================================================
+        # -----------------------------------------------------
+        # Empty / already translated chapter
+        # -----------------------------------------------------
 
-        for task in runnable_tasks:
-            queue.enqueue(task)
-
-        print(
-            f"[Task CLI] {chapter_id}: "
-            f"{len(runnable_tasks)} tasks queued"
+        chapter_task = ChapterTask(
+            task_id=task_id,
+            chapter_id=chapter_id,
+            status=ChapterTaskStatus.PENDING,
         )
 
-        # =====================================================
-        # Persistence callback
-        # =====================================================
+        chapter_repository.create(
+            chapter_task,
+            chapter_index=chapter_index,
+            result_path=json_file,
+        )
 
-        def persist_task(
+        print(f"[Task CLI] Registered chapter: {chapter_id} ({num_tasks} paragraphs)")
+
+    # =========================================================
+    # 6. Load runnable chapters
+    # =========================================================
+
+    runnable_records = chapter_repository.get_runnable()
+
+    for record in runnable_records:
+        chapter_id = str(record["chapter_id"])
+
+        chapter_task = ChapterTask(
+            task_id=str(record["task_id"]),
+            chapter_id=chapter_id,
+            status=ChapterTaskStatus(str(record["status"])),
+            retry_count=int(record["retry_count"] or 0),
+            error=record["error"],
+            result_path=record["result_path"],
+        )
+
+        queue.enqueue(chapter_task)
+
+    print(f"[Task CLI] Queued {len(runnable_records)} chapters.")
+
+    # =========================================================
+    # 7. Handler
+    # =========================================================
+
+    def task_handler(
+        chapter_task,
+        worker_pool,
+    ):
+        executor = executors.get(chapter_task.chapter_id)
+
+        if executor is None:
+            return TaskExecutionResult.failure_result(
+                f"Executor not found for chapter: {chapter_task.chapter_id}"
+            )
+
+        return executor.create_chapter_handler()(
+            chapter_task,
+            worker_pool,
+        )
+
+    # =========================================================
+    # 8. Persistence hooks
+    # =========================================================
+
+    def on_task_started(
+        task,
+    ):
+        if not isinstance(
             task,
-            repo=repository,
+            ChapterTask,
         ):
-            repo.update_chapter_task(
-                task
-            )
+            return
 
-        # =====================================================
-        # Handler
-        # =====================================================
-
-        task_handler = (
-            executor.create_task_handler()
+        chapter_repository.update_status(
+            task.chapter_id,
+            ChapterTaskStatus.RUNNING,
         )
 
-        # =====================================================
-        # WorkerPool
-        # =====================================================
-
-        pool = WorkerPool(
-            queue=queue,
-            worker_count=args.worker_count,
-            task_handler=task_handler,
-            max_retries=args.retry_count,
-            logger=self.logger,
-            retry_policy=retry_policy,
-            on_task_update=persist_task,
+        attempt_id = chapter_repository.create_attempt(
+            task_id=task.task_id,
+            chapter_id=task.chapter_id,
+            attempt=task.retry_count + 1,
+            worker_id=threading.current_thread().name,
+            status="RUNNING",
         )
 
-        try:
+        task._attempt_id = attempt_id
 
-            pool.start()
+    def on_task_retry(
+        task,
+        error,
+    ):
+        if not isinstance(
+            task,
+            ChapterTask,
+        ):
+            return
 
-            completed = queue.join(
-                timeout=300
+        chapter_repository.increment_retry(
+            task.chapter_id,
+            error,
+        )
+
+        attempt_id = getattr(
+            task,
+            "_attempt_id",
+            None,
+        )
+
+        if attempt_id is not None:
+            chapter_repository.finish_attempt(
+                attempt_id,
+                status="RETRYING",
+                error=error,
             )
 
-            if not completed:
+        chapter_repository.update_status(
+            task.chapter_id,
+            ChapterTaskStatus.RETRYING,
+            error=error,
+        )
 
-                print(
-                    f"[Task CLI] {chapter_id}: "
-                    f"timeout"
-                )
+    def on_task_success(
+        task,
+    ):
+        if not isinstance(
+            task,
+            ChapterTask,
+        ):
+            return
 
-                pool.shutdown(
-                    wait=True,
-                    cancel_pending=True,
-                )
+        chapter_repository.update_status(
+            task.chapter_id,
+            ChapterTaskStatus.SUCCESS,
+        )
 
-            else:
+        attempt_id = getattr(
+            task,
+            "_attempt_id",
+            None,
+        )
 
-                pool.shutdown(
-                    wait=True
-                )
-
-        except KeyboardInterrupt:
-
-            print(
-                f"\n[Task CLI] {chapter_id}: "
-                f"interrupted."
+        if attempt_id is not None:
+            chapter_repository.finish_attempt(
+                attempt_id,
+                status="SUCCESS",
             )
+
+        repository.refresh_task_progress(task.task_id)
+
+    def on_task_failed(
+        task,
+        error,
+    ):
+        if not isinstance(
+            task,
+            ChapterTask,
+        ):
+            return
+
+        chapter_repository.update_status(
+            task.chapter_id,
+            ChapterTaskStatus.FAILED,
+            error=error,
+        )
+
+        attempt_id = getattr(
+            task,
+            "_attempt_id",
+            None,
+        )
+
+        if attempt_id is not None:
+            chapter_repository.finish_attempt(
+                attempt_id,
+                status="FAILED",
+                error=error,
+            )
+
+        repository.refresh_task_progress(task.task_id)
+
+    # =========================================================
+    # 9. WorkerPool
+    # =========================================================
+
+    pool = WorkerPool(
+        queue=queue,
+        worker_count=args.worker_count,
+        task_handler=task_handler,
+        max_retries=args.retry_count,
+        logger=self.logger,
+        on_task_started=on_task_started,
+        on_task_retry=on_task_retry,
+        on_task_success=on_task_success,
+        on_task_failed=on_task_failed,
+    )
+
+    try:
+        pool.start()
+
+        completed = queue.join(timeout=300)
+
+        if not completed:
+            print("[Task CLI] Timeout waiting for all chapters.")
 
             pool.shutdown(
                 wait=True,
                 cancel_pending=True,
             )
 
-            raise
+        else:
+            pool.shutdown(wait=True)
 
-        finally:
+    finally:
+        if pool._started:
+            pool.shutdown(wait=True)
 
-            if pool._started:
-                pool.shutdown(
-                    wait=True
-                )
+    # =========================================================
+    # 10. Final progress
+    # =========================================================
 
-        # =====================================================
-        # Persist JSON
-        # =====================================================
+    repository.refresh_task_progress(task_id)
 
-        executor.persist_results()
+    task_record = repository.get(task_id)
 
-        # =====================================================
-        # Reload final state from SQLite
-        # =====================================================
+    print("\n[Task CLI] Translation finished.")
 
-        final_tasks = (
-            repository.get_chapter_tasks(
-                task_ids
-            )
-        )
+    if task_record:
+        print(f"[Task CLI] Task: {task_record['task_id']}")
 
-        success_count = sum(
-            1
-            for task in final_tasks
-            if task.status
-            == ChapterTaskStatus.SUCCESS
-        )
-
-        failed_count = sum(
-            1
-            for task in final_tasks
-            if task.status
-            == ChapterTaskStatus.FAILED
-        )
-
-        retry_count = sum(
-            task.retry_count
-            for task in final_tasks
-        )
+        print(f"[Task CLI] Status: {task_record['status']}")
 
         print(
-            f"[Task CLI] {chapter_id}: "
-            f"{success_count} succeeded, "
-            f"{failed_count} failed, "
-            f"{retry_count} retries"
+            f"[Task CLI] Progress: "
+            f"{task_record['completed_chapters']}/"
+            f"{task_record['total_chapters']}"
         )
 
-        if failed_count:
-
-            print(
-                f"[Task CLI] {chapter_id}: "
-                f"failed tasks:"
-            )
-
-            for task in final_tasks:
-
-                if (
-                    task.status
-                    == ChapterTaskStatus.FAILED
-                ):
-                    print(
-                        f"    {task.task_id}: "
-                        f"{task.error}"
-                    )
-
-        print(
-            f"[Task CLI] {chapter_id}: "
-            f"results saved."
-        )
-
-    print(
-        "\n[Task CLI] All translations complete."
-    )
-
-    print(
-        "[Task CLI] Run with "
-        "--rebuild_from_json_dir "
-        "to rebuild EPUB."
-    )
+        print(f"[Task CLI] Failed: {task_record['failed_chapters']}")
