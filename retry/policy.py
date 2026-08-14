@@ -46,13 +46,27 @@ class RetryPolicy:
         self,
         *,
         max_retries: int = 3,
+        base_delay: float = 0.0,
+        max_delay: float = 60.0,
     ):
         if max_retries < 0:
             raise ValueError(
                 "max_retries must be >= 0"
             )
 
+        if base_delay < 0:
+            raise ValueError(
+                "base_delay must be >= 0"
+            )
+
+        if max_delay < base_delay:
+            raise ValueError(
+                "max_delay must be >= base_delay"
+            )
+
         self.max_retries = max_retries
+        self.base_delay = float(base_delay)
+        self.max_delay = float(max_delay)
 
     def classify(
         self,
@@ -89,5 +103,8 @@ class RetryPolicy:
         place.
         """
 
-        _ = retry_count
-        return 0.0
+        retry_count = max(0, int(retry_count))
+        return min(
+            self.max_delay,
+            self.base_delay * (2**retry_count),
+        )

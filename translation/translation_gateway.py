@@ -21,19 +21,19 @@ class TranslationGateway:
     Reliability boundary around external translation API.
 
     Responsibilities:
-        - global rate limiting
         - API key acquisition
-        - per-key rate limiting
+        - global concurrency limiting
         - per-key concurrency limiting
         - key cooldown
-        - key failover
-        - retry/backoff
-        - request observability
+        - key disable/failover
+        - API-level retry/backoff
 
     Does NOT own:
         - chapter retry policy
         - SQLite
         - WorkerPool
+        - prompt construction
+        - context management
     """
 
     def __init__(
@@ -63,13 +63,17 @@ class TranslationGateway:
     # =========================================================
 
     def translate(
-    self,
-    text: str,
-    language: str,
-    **kwargs: Any,
-) -> Any:
+        self,
+        text: str,
+        language: str,
+        **kwargs: Any,
+    ) -> str:
         """
         Execute one reliable translation request.
+
+        One call may internally retry at API level.
+
+        WorkerPool is NOT involved here.
         """
 
         last_error: Exception | None = None
@@ -93,10 +97,12 @@ class TranslationGateway:
                                     text=text,
                                     language=language,
                                     api_key=key,
+                                    key_id=key_id,
                                     **kwargs,
                                 )
 
                         except TranslationRateLimitError as exc:
+
                             retry_after = (
                                 exc.retry_after
                                 if exc.retry_after is not None
@@ -121,6 +127,7 @@ class TranslationGateway:
                             continue
 
                         except TranslationAuthenticationError as exc:
+
                             self.api_key_pool.report_failure(
                                 key_id,
                                 disable=True,
@@ -132,7 +139,7 @@ class TranslationGateway:
                                 raise
 
                             self._sleep_before_retry(
-                                retry_count,
+                                retry_count
                             )
 
                             continue
@@ -142,6 +149,7 @@ class TranslationGateway:
                             TranslationConnectionError,
                             TranslationServerError,
                         ) as exc:
+
                             self.api_key_pool.report_failure(
                                 key_id,
                                 cooldown=self.cooldown_seconds,
@@ -153,19 +161,27 @@ class TranslationGateway:
                                 raise
 
                             self._sleep_before_retry(
-                                retry_count,
+                                retry_count
                             )
 
                             continue
 
                         else:
+
                             self.api_key_pool.report_success(
                                 key_id
                             )
 
-                            return result
+                            return str(result)
 
-            except Exception as exc:
+            except (
+                TranslationRateLimitError,
+                TranslationAuthenticationError,
+                TranslationTimeoutError,
+                TranslationConnectionError,
+                TranslationServerError,
+            ) as exc:
+
                 last_error = exc
 
                 if retry_count >= self.max_retries:
@@ -192,13 +208,15 @@ class TranslationGateway:
         text: str,
         language: str,
         api_key: str,
+        key_id: str | None = None,
         **kwargs: Any,
-    ) -> Any:
+    ) -> str:
 
         return self.translator.translate(
             text,
             language,
             api_key=api_key,
+            key_id=key_id,
             **kwargs,
         )
 

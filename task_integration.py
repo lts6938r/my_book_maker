@@ -80,17 +80,13 @@ def translate_paragraph(
     chapter_id: str | None = None,
     worker_id: str | None = None,
 ) -> ParagraphTranslationResult:
-    """
-    Perform exactly one translation request.
-
-    No retry happens here.
-
-    Retry responsibility belongs to WorkerPool / TaskEngine.
-    """
 
     translated_text = gateway.translate(
         text,
         language,
+        task_id=task_id,
+        chapter_id=chapter_id,
+        worker_id=worker_id,
     )
 
     if translated_text is None:
@@ -137,22 +133,17 @@ class JSONTaskBuilder:
         path = Path(json_path)
 
         if not path.exists():
-            raise FileNotFoundError(
-                f"JSON file not found: {json_path}"
-            )
+            raise FileNotFoundError(f"JSON file not found: {json_path}")
 
         try:
             with path.open("r", encoding="utf-8") as file:
                 items = json.load(file)
         except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Invalid JSON in chapter file: {json_path}"
-            ) from exc
+            raise ValueError(f"Invalid JSON in chapter file: {json_path}") from exc
 
         if not isinstance(items, list):
             raise ValueError(
-                f"Expected JSON root to be list, "
-                f"got {type(items).__name__}"
+                f"Expected JSON root to be list, got {type(items).__name__}"
             )
 
         tasks: list[TranslationParagraph] = []
@@ -175,10 +166,7 @@ class JSONTaskBuilder:
 
             if not isinstance(original, str):
                 logger.warning(
-                    "invalid_original_text "
-                    "path=%s "
-                    "chapter_id=%s "
-                    "item_index=%s",
+                    "invalid_original_text path=%s chapter_id=%s item_index=%s",
                     json_path,
                     chapter_id,
                     index,
@@ -233,9 +221,7 @@ class ResultProcessor:
         value = str(translation_result).strip()
 
         if not value:
-            raise ValueError(
-                f"Empty translation for paragraph {para.item_index}"
-            )
+            raise ValueError(f"Empty translation for paragraph {para.item_index}")
 
         para.item_dict["translated"] = value
         para.translated_text = value
@@ -311,9 +297,7 @@ class ResultProcessor:
                 except OSError:
                     pass
 
-            raise RuntimeError(
-                f"Failed to atomically save JSON: {json_path}"
-            ) from exc
+            raise RuntimeError(f"Failed to atomically save JSON: {json_path}") from exc
 
 
 # ============================================================================
@@ -404,9 +388,7 @@ class JSONFileTaskExecutor:
         """
 
         if self.translation_gateway is None:
-            raise RuntimeError(
-                "JSONFileTaskExecutor requires a TranslationGateway"
-            )
+            raise RuntimeError("JSONFileTaskExecutor requires a TranslationGateway")
 
         return self.translation_gateway
 
@@ -456,10 +438,7 @@ class JSONFileTaskExecutor:
             self.chapter_id,
         )
 
-        self.task_by_id = {
-            paragraph.item_index: paragraph
-            for paragraph in self.tasks
-        }
+        self.task_by_id = {paragraph.item_index: paragraph for paragraph in self.tasks}
 
         self._loaded = True
 
@@ -469,7 +448,9 @@ class JSONFileTaskExecutor:
     # WorkerPool handler
     # ------------------------------------------------------------------
 
-    def create_chapter_handler(self) -> Callable[
+    def create_chapter_handler(
+        self,
+    ) -> Callable[
         [ChapterTask, Any, str],
         TaskExecutionResult,
     ]:
@@ -583,10 +564,7 @@ class JSONFileTaskExecutor:
                 )
 
                 logger.exception(
-                    "chapter_execution_failed "
-                    "task_id=%s "
-                    "chapter_id=%s "
-                    "worker_id=%s",
+                    "chapter_execution_failed task_id=%s chapter_id=%s worker_id=%s",
                     self.task_id,
                     self.chapter_id,
                     worker_id,
