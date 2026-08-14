@@ -916,6 +916,16 @@ class WorkerPool:
                     worker_id,
                 )
 
+                # A queued chapter may be new work or a retry.  Establish
+                # the execution state immediately before invoking the
+                # handler so both PENDING and RETRYING chapters can legally
+                # complete with SUCCESS/FAILURE.
+                if chapter_task.status in {
+                    ChapterTaskStatus.PENDING,
+                    ChapterTaskStatus.RETRYING,
+                }:
+                    chapter_task.mark_running()
+
                 result = self.handler(
                     chapter_task,
                     self,

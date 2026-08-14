@@ -62,37 +62,32 @@ class RetryPolicy:
 
     def should_retry(
         self,
-        error: BaseException,
+        error: BaseException | str,
+        *,
+        attempt: int,
+    ) -> bool:
+        """Return whether the requested retry is within the retry budget.
+
+        The handler has already classified the execution outcome by
+        returning ``TaskExecutionResult.RETRY``.  The policy therefore owns
+        only the retry budget here; it must not reject an explicit retry just
+        because the error is represented as a plain string.
+        """
+
+        _ = error
+        return int(attempt) <= self.max_retries
+
+    def next_delay(
+        self,
+        *,
         retry_count: int,
-    ) -> RetryDecision:
-        decision = self.classify(error)
+    ) -> float:
+        """Return the delay before the next retry.
 
-        if not decision.retryable:
-            return RetryDecision(
-                retry=False,
-                category=decision.category,
-                reason=str(error),
-                retry_count=retry_count,
-                max_retries=self.max_retries,
-            )
+        The default policy is immediate retry.  WorkerPool owns applying the
+        returned delay, keeping timing and execution orchestration in one
+        place.
+        """
 
-        if retry_count >= self.max_retries:
-            return RetryDecision(
-                retry=False,
-                category=decision.category,
-                reason=(
-                    "retry budget exhausted: "
-                    f"{retry_count}/"
-                    f"{self.max_retries}"
-                ),
-                retry_count=retry_count,
-                max_retries=self.max_retries,
-            )
-
-        return RetryDecision(
-            retry=True,
-            category=decision.category,
-            reason=str(error),
-            retry_count=retry_count,
-            max_retries=self.max_retries,
-        )
+        _ = retry_count
+        return 0.0

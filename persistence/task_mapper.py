@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 from typing import Any
 
@@ -77,37 +76,6 @@ def _datetime_to_string(
     return parsed.isoformat()
 
 
-def _parse_chapter_ids(
-    value: Any,
-) -> list[str]:
-    """
-    Parse persisted chapter_ids.
-
-    Supported:
-
-        list
-        JSON encoded list
-        None
-    """
-
-    if value is None:
-        return []
-
-    if isinstance(value, list):
-        return [str(item) for item in value]
-
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            return []
-
-        if isinstance(parsed, list):
-            return [str(item) for item in parsed]
-
-    return []
-
-
 # ============================================================
 # Task -> record
 # ============================================================
@@ -116,113 +84,29 @@ def _parse_chapter_ids(
 def task_to_record(
     task: Task,
 ) -> dict[str, Any]:
-    """
-    Convert a runtime Task into a persistence record.
-
-    The persistence layer tolerates Task implementations that
-    do not expose retry_count explicitly.
-    """
-
-    now = datetime.now(UTC)
-
-    created_at = getattr(
-        task,
-        "created_at",
-        None,
-    )
-
-    updated_at = getattr(
-        task,
-        "updated_at",
-        None,
-    )
-
-    started_at = getattr(
-        task,
-        "started_at",
-        None,
-    )
-
-    finished_at = getattr(
-        task,
-        "finished_at",
-        None,
-    )
-
-    retry_count = getattr(
-        task,
-        "retry_count",
-        0,
-    )
-
-    chapter_ids = getattr(
-        task,
-        "chapter_ids",
-        [],
-    )
-
     return {
         "task_id": task.task_id,
         "book_id": task.book_id,
-        "total_chapters": int(
-            getattr(
-                task,
-                "total_chapters",
-                0,
-            )
-        ),
+        "total_chapters": task.total_chapters,
         "status": (
             task.status.value if hasattr(task.status, "value") else str(task.status)
         ),
-        "completed_chapters": int(
-            getattr(
-                task,
-                "completed_chapters",
-                0,
-            )
-        ),
-        "failed_chapters": int(
-            getattr(
-                task,
-                "failed_chapters",
-                0,
-            )
-        ),
-        "retry_count": int(retry_count or 0),
-        "error": getattr(
-            task,
-            "error",
-            None,
-        ),
+        "completed_chapters": task.completed_chapters,
+        "failed_chapters": task.failed_chapters,
+        "retry_count": 0,
+        "error": task.error,
         "created_at": (
-            created_at.isoformat()
-            if isinstance(created_at, datetime)
-            else str(created_at)
-            if created_at is not None
-            else now.isoformat()
+            task.created_at.isoformat()
+            if task.created_at
+            else datetime.now(UTC).isoformat()
         ),
         "updated_at": (
-            updated_at.isoformat()
-            if isinstance(updated_at, datetime)
-            else str(updated_at)
-            if updated_at is not None
-            else now.isoformat()
+            task.updated_at.isoformat()
+            if task.updated_at
+            else datetime.now(UTC).isoformat()
         ),
-        "started_at": (
-            started_at.isoformat()
-            if isinstance(started_at, datetime)
-            else str(started_at)
-            if started_at is not None
-            else None
-        ),
-        "finished_at": (
-            finished_at.isoformat()
-            if isinstance(finished_at, datetime)
-            else str(finished_at)
-            if finished_at is not None
-            else None
-        ),
-        "chapter_ids": json.dumps([str(chapter_id) for chapter_id in chapter_ids]),
+        "started_at": (task.started_at.isoformat() if task.started_at else None),
+        "finished_at": (task.finished_at.isoformat() if task.finished_at else None),
     }
 
 
@@ -235,10 +119,11 @@ def record_to_task(
     record: dict[str, Any],
 ) -> Task:
     """
-    Convert a row from `tasks` into a runtime Task.
+    Convert a persisted tasks-table record into a runtime Task.
 
-    This mapper MUST only be used for records from
-    the `tasks` table.
+    IMPORTANT:
+        retry_count is persistence/execution metadata and is not
+        part of the current Task runtime model.
     """
 
     status_value = record.get(
@@ -273,12 +158,6 @@ def record_to_task(
                 0,
             )
         ),
-        retry_count=int(
-            record.get(
-                "retry_count",
-                0,
-            )
-        ),
         error=record.get("error"),
     )
 
@@ -298,8 +177,6 @@ def record_to_task(
 
     task.started_at = started_at
     task.finished_at = finished_at
-
-    task.chapter_ids = _parse_chapter_ids(record.get("chapter_ids"))
 
     return task
 

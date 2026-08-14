@@ -18,7 +18,7 @@ class TaskService:
 
     Responsibilities:
         - create/persist top-level tasks
-        - enqueue runtime tasks
+        - coordinate startup loading of runnable chapters
         - startup recovery
         - top-level task state transitions
         - top-level task progress queries
@@ -50,20 +50,19 @@ class TaskService:
         task: Task,
     ) -> bool:
         """
-        Persist a new top-level Task and enqueue it.
+        Persist a new top-level Task.
 
-        Persistence always happens before enqueue.
+        The top-level Task is an aggregate and is never enqueued. Runnable
+        ChapterTasks are loaded separately by TaskStartup / TaskLoader.
 
         Returns:
-            True  -> task was newly persisted and queued.
+            True  -> task was newly persisted.
             False -> task already exists.
         """
         created = self.repository.save_task(task)
 
         if not created:
             return False
-
-        self.queue.enqueue(task)
 
         return True
 

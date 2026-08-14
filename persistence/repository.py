@@ -58,10 +58,9 @@ class TaskRepository:
                     created_at,
                     updated_at,
                     started_at,
-                    finished_at,
-                    chapter_ids
+                    finished_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["task_id"],
@@ -76,7 +75,6 @@ class TaskRepository:
                     record["updated_at"],
                     record["started_at"],
                     record["finished_at"],
-                    record.get("chapter_ids"),
                 ),
             )
 
@@ -120,10 +118,9 @@ class TaskRepository:
                     created_at,
                     updated_at,
                     started_at,
-                    finished_at,
-                    chapter_ids
+                    finished_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -142,7 +139,6 @@ class TaskRepository:
                     self._timestamp(kwargs.get("finished_at"))
                     if kwargs.get("finished_at") is not None
                     else None,
-                    kwargs.get("chapter_ids"),
                 ),
             )
 
@@ -1038,6 +1034,19 @@ class ChapterRepository:
             )
 
         return cursor.rowcount == 1
+
+    def update_from_task(
+        self,
+        task: ChapterTask,
+    ) -> bool:
+        """Persist the current runtime state of a ChapterTask.
+
+        This name makes the runtime-to-persistence direction explicit for
+        translation pipeline callers.  The canonical implementation remains
+        ``update_chapter_task``.
+        """
+
+        return self.update_chapter_task(task)
 
     def save_or_update(
         self,

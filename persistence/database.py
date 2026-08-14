@@ -150,12 +150,7 @@ class SQLiteDatabase:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 started_at TEXT,
-                finished_at TEXT,
-
-                -- JSON representation of chapter ids is retained
-                -- only as compatibility metadata. The canonical
-                -- chapter relation is the chapters table.
-                chapter_ids TEXT
+                finished_at TEXT
             );
 
 
