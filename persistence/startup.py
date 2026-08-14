@@ -16,13 +16,17 @@ class TaskStartup:
 
     Startup sequence:
 
-        1. Recover interrupted parent Tasks
-        2. Recover interrupted ChapterTasks
-        3. Load PENDING / RETRYING ChapterTasks
-        4. Enqueue ChapterTasks into runtime queue
+        1. Recover interrupted parent Tasks.
+        2. Recover interrupted ChapterTasks.
+        3. Synchronize parent task progress.
+        4. Load PENDING / RETRYING ChapterTasks.
+        5. Enqueue runnable ChapterTasks.
 
-    The runtime queue contains ChapterTask objects,
-    not top-level Task objects.
+    Runtime execution unit:
+        ChapterTask
+
+    Top-level Task:
+        persistence / progress / bookkeeping only.
     """
 
     def __init__(
@@ -35,9 +39,15 @@ class TaskStartup:
         self.chapter_repository = chapter_repository
         self.queue = queue
 
+    # =========================================================
+    # Startup recovery
+    # =========================================================
+
     def recover(self) -> int:
         """
-        Recover persistent state and load runnable chapters.
+        Recover persisted state and enqueue runnable chapters.
+
+        Recovery is performed before loading the runtime queue.
 
         Returns:
             Number of ChapterTask objects loaded into the queue.

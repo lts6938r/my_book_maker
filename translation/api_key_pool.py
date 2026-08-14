@@ -2,407 +2,363 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any, Self
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+
+from task_system import APIKey, APIKeyStatus
 
 
-class ApiKeyStatus(str, Enum):
-    AVAILABLE = "AVAILABLE"
-    COOLDOWN = "COOLDOWN"
-    DISABLED = "DISABLED"
-
-
-@dataclass
-class ApiKeyState:
-    key: str
-
-    status: ApiKeyStatus = ApiKeyStatus.AVAILABLE
-
-    total_requests: int = 0
-    successful_requests: int = 0
-    failed_requests: int = 0
-
-    active_requests: int = 0
-
-    last_used_at: float | None = None
-    cooldown_until: float | None = None
-
-    consecutive_failures: int = 0
-
-    lock: threading.Lock = field(
-        default_factory=threading.Lock,
-        repr=False,
-    )
-
-
-class ApiKeyLease:
+class APIKeyPool:
     """
-    A leased API key.
-
-    The caller MUST release the lease.
-
-    Prefer:
-
-        with pool.acquire() as lease:
-            key = lease.key
-    """
-
-    def __init__(
-        self,
-        pool: ApiKeyPool,
-        state: ApiKeyState,
-    ):
-        self.pool = pool
-        self.state = state
-        self.key = state.key
-        self._released = False
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(
-        self,
-        exc_type,
-        exc,
-        tb,
-    ) -> None:
-        self.release()
-
-    def release(self) -> None:
-        if self._released:
-            return
-
-        self._released = True
-        self.pool.release(self.state.key)
-
-
-class ApiKeyPool:
-    """
-    Thread-safe API key resource pool.
+    Thread-safe API key pool.
 
     Responsibilities:
-    - key selection
-    - per-key concurrency control
-    - cooldown
-    - failure tracking
-    - key disabling
-    - failover
+        - API key selection
+        - cooldown handling
+        - authentication failure disabling
+        - request success/failure statistics
+        - concurrent access protection
+
+    APIKey objects are owned by task_system.
+
+    This class only manages their runtime lifecycle.
     """
 
     def __init__(
         self,
-        keys: list[str],
-        *,
-        max_concurrency_per_key: int = 1,
-        cooldown_seconds: float = 30.0,
-        acquire_timeout: float = 30.0,
-    ):
-        if not keys:
-            raise ValueError("API key pool cannot be empty")
+        configs: list[dict[str, str]] | None = None,
+    ) -> None:
+        self._keys: dict[str, APIKey] = {}
+        self._lock = threading.RLock()
 
-        if max_concurrency_per_key <= 0:
-            raise ValueError(
-                "max_concurrency_per_key must be > 0"
+        for config in configs or []:
+            key_id = (
+                config.get("key_id")
+                or config.get("api_key")
             )
 
-        self.max_concurrency_per_key = (
-            max_concurrency_per_key
-        )
+            api_key = config.get(
+                "api_key",
+                "",
+            )
 
-        self.cooldown_seconds = cooldown_seconds
-        self.acquire_timeout = acquire_timeout
+            if not key_id or not api_key:
+                continue
 
-        self._condition = threading.Condition()
+            self._keys[key_id] = APIKey(
+                key_id=key_id,
+                api_key=api_key,
+                status=APIKeyStatus.ACTIVE,
+            )
 
-        self._keys: dict[str, ApiKeyState] = {
-            key: ApiKeyState(key=key)
-            for key in dict.fromkeys(keys)
-        }
+    # ========================================================
+    # Lookup
+    # ========================================================
 
-        self._cursor = 0
+    def get_key(
+        self,
+        key_id: str,
+    ) -> APIKey | None:
+        """
+        Return a key by ID.
 
-    # =========================================================
+        The returned APIKey object is the actual managed object.
+        """
+        with self._lock:
+            return self._keys.get(key_id)
+
+    # ========================================================
     # Acquire
-    # =========================================================
+    # ========================================================
 
+    @contextmanager
     def acquire(
         self,
-        timeout: float | None = None,
-    ) -> ApiKeyLease:
+    ) -> Iterator[object]:
         """
-        Acquire one available API key.
+        Acquire one currently usable API key.
 
-        Selection strategy:
-            round-robin among eligible keys.
+        Blocks until a usable key becomes available.
 
-        Eligibility:
-            - not disabled
-            - cooldown expired
-            - active_requests < max_concurrency_per_key
-        """
+        Usage:
 
-        timeout = (
-            self.acquire_timeout
-            if timeout is None
-            else timeout
-        )
-
-        deadline = time.monotonic() + timeout
-
-        with self._condition:
-            while True:
-                self._refresh_cooldowns()
-
-                state = self._select_available_key()
-
-                if state is not None:
-                    state.active_requests += 1
-                    state.total_requests += 1
-                    state.last_used_at = time.time()
-
-                    return ApiKeyLease(
-                        self,
-                        state,
-                    )
-
-                remaining = deadline - time.monotonic()
-
-                if remaining <= 0:
-                    raise TimeoutError(
-                        "No API key available"
-                    )
-
-                self._condition.wait(
-                    timeout=min(
-                        remaining,
-                        0.5,
-                    )
+            with pool.acquire() as lease:
+                response = client.translate(
+                    api_key=lease.key
                 )
 
-    def _select_available_key(
+        The lease contains:
+
+            lease.key
+            lease.key_id
+        """
+
+        while True:
+            key = self._try_acquire()
+
+            if key is not None:
+                lease = APIKeyLease(
+                    key=key.api_key,
+                    key_id=key.key_id,
+                )
+
+                try:
+                    yield lease
+
+                finally:
+                    self._release(key)
+
+                return
+
+            time.sleep(0.1)
+
+    def _try_acquire(
         self,
-    ) -> ApiKeyState | None:
-        states = list(self._keys.values())
+    ) -> APIKey | None:
+        """
+        Find one currently usable key.
 
-        if not states:
-            return None
+        The selection is protected by the pool lock.
+        """
 
-        count = len(states)
+        with self._lock:
+            now = datetime.now(UTC)
 
-        for offset in range(count):
-            index = (
-                self._cursor + offset
-            ) % count
+            for key in self._keys.values():
 
-            state = states[index]
+                # ------------------------------------------------
+                # Disabled
+                # ------------------------------------------------
 
-            if (
-                state.status
-                != ApiKeyStatus.AVAILABLE
-            ):
-                continue
+                if key.status == APIKeyStatus.DISABLED:
+                    continue
 
-            if (
-                state.active_requests
-                >= self.max_concurrency_per_key
-            ):
-                continue
+                # ------------------------------------------------
+                # Failed
+                #
+                # If task_system defines FAILED as a terminal
+                # key state, do not select it.
+                # ------------------------------------------------
 
-            self._cursor = (
-                index + 1
-            ) % count
+                if key.status == APIKeyStatus.FAILED:
+                    continue
 
-            return state
+                # ------------------------------------------------
+                # Cooldown
+                # ------------------------------------------------
+
+                if key.status == APIKeyStatus.COOLDOWN:
+
+                    cooldown_until = (
+                        key.cooldown_until
+                    )
+
+                    if (
+                        cooldown_until is not None
+                        and cooldown_until > now
+                    ):
+                        continue
+
+                    # Cooldown expired.
+                    key.status = APIKeyStatus.ACTIVE
+                    key.cooldown_until = None
+
+                # ------------------------------------------------
+                # Acquire
+                # ------------------------------------------------
+
+                key.request_count += 1
+                key.last_used_at = now
+
+                return key
 
         return None
 
-    # =========================================================
-    # Release
-    # =========================================================
-
-    def release(
+    def _release(
         self,
-        key: str,
+        key: APIKey,
     ) -> None:
-        with self._condition:
-            state = self._require_key(key)
+        """
+        Release an acquired key.
 
-            if state.active_requests > 0:
-                state.active_requests -= 1
+        The current implementation does not maintain an
+        in-flight counter.
 
-            self._condition.notify_all()
+        A key remains ACTIVE unless report_failure()
+        changed its state during the request.
+        """
+        return
 
-    # =========================================================
+    # ========================================================
     # Success
-    # =========================================================
+    # ========================================================
 
     def report_success(
         self,
-        key: str,
+        key_id: str,
     ) -> None:
-        with self._condition:
-            state = self._require_key(key)
+        """
+        Report a successful API request.
+        """
 
-            state.successful_requests += 1
-            state.consecutive_failures = 0
+        with self._lock:
+            key = self._keys.get(key_id)
 
-            self._condition.notify_all()
+            if key is None:
+                return
 
-    # =========================================================
+            key.success_count += 1
+
+            # Reset cooldown if it has already expired.
+            if key.status == APIKeyStatus.COOLDOWN:
+                now = datetime.now(UTC)
+
+                cooldown_until = (
+                    key.cooldown_until
+                )
+
+                if (
+                    cooldown_until is None
+                    or cooldown_until <= now
+                ):
+                    key.status = APIKeyStatus.ACTIVE
+                    key.cooldown_until = None
+
+    # ========================================================
     # Failure
-    # =========================================================
+    # ========================================================
 
     def report_failure(
         self,
-        key: str,
+        key_id: str,
         *,
         cooldown: float | None = None,
         disable: bool = False,
     ) -> None:
-        with self._condition:
-            state = self._require_key(key)
+        """
+        Report a failed API request.
 
-            state.failed_requests += 1
-            state.consecutive_failures += 1
+        Parameters:
+            cooldown:
+                Number of seconds for temporary cooldown.
+
+            disable:
+                Permanently disable this key for the
+                lifetime of the current APIKeyPool.
+        """
+
+        with self._lock:
+            key = self._keys.get(key_id)
+
+            if key is None:
+                return
+
+            key.failure_count += 1
+
+            # ------------------------------------------------
+            # Permanent disable
+            # ------------------------------------------------
 
             if disable:
-                state.status = (
-                    ApiKeyStatus.DISABLED
-                )
-                state.cooldown_until = None
+                key.status = APIKeyStatus.DISABLED
+                key.cooldown_until = None
+                return
 
-            elif cooldown is not None:
-                state.status = (
-                    ApiKeyStatus.COOLDOWN
-                )
+            # ------------------------------------------------
+            # Temporary cooldown
+            # ------------------------------------------------
 
-                state.cooldown_until = (
-                    time.monotonic()
-                    + max(0.0, cooldown)
-                )
-
-            self._condition.notify_all()
-
-    # =========================================================
-    # Cooldown
-    # =========================================================
-
-    def _refresh_cooldowns(self) -> None:
-        now = time.monotonic()
-
-        for state in self._keys.values():
-            if (
-                state.status
-                != ApiKeyStatus.COOLDOWN
-            ):
-                continue
-
-            if (
-                state.cooldown_until is None
-                or state.cooldown_until <= now
-            ):
-                state.status = (
-                    ApiKeyStatus.AVAILABLE
-                )
-                state.cooldown_until = None
-
-    # =========================================================
-    # Disable / Enable
-    # =========================================================
-
-    def disable(
-        self,
-        key: str,
-    ) -> None:
-        with self._condition:
-            state = self._require_key(key)
-
-            state.status = (
-                ApiKeyStatus.DISABLED
+            cooldown_seconds = (
+                30.0
+                if cooldown is None
+                else max(0.0, cooldown)
             )
 
-            state.cooldown_until = None
+            key.status = APIKeyStatus.COOLDOWN
 
-            self._condition.notify_all()
-
-    def enable(
-        self,
-        key: str,
-    ) -> None:
-        with self._condition:
-            state = self._require_key(key)
-
-            state.status = (
-                ApiKeyStatus.AVAILABLE
+            key.cooldown_until = (
+                datetime.now(UTC)
+                + timedelta(
+                    seconds=cooldown_seconds,
+                )
             )
 
-            state.cooldown_until = None
-            state.consecutive_failures = 0
-
-            self._condition.notify_all()
-
-    # =========================================================
+    # ========================================================
     # Inspection
-    # =========================================================
+    # ========================================================
 
-    def snapshot(self) -> list[dict[str, Any]]:
-        with self._condition:
-            self._refresh_cooldowns()
+    def list_keys(
+        self,
+    ) -> list[APIKey]:
+        """
+        Return a snapshot of all configured API keys.
 
-            return [
-                {
-                    "key": state.key,
-                    "status": state.status.value,
-                    "total_requests": (
-                        state.total_requests
-                    ),
-                    "successful_requests": (
-                        state.successful_requests
-                    ),
-                    "failed_requests": (
-                        state.failed_requests
-                    ),
-                    "active_requests": (
-                        state.active_requests
-                    ),
-                    "last_used_at": (
-                        state.last_used_at
-                    ),
-                    "cooldown_until": (
-                        state.cooldown_until
-                    ),
-                    "consecutive_failures": (
-                        state.consecutive_failures
-                    ),
-                }
-                for state in self._keys.values()
-            ]
+        The APIKey objects themselves are shared runtime
+        objects, but the container is copied.
+        """
+
+        with self._lock:
+            return list(self._keys.values())
 
     def available_count(self) -> int:
-        with self._condition:
-            self._refresh_cooldowns()
+        """
+        Return the number of currently usable API keys.
+        """
 
-            return sum(
-                1
-                for state in self._keys.values()
-                if (
-                    state.status
-                    == ApiKeyStatus.AVAILABLE
-                )
-                and (
-                    state.active_requests
-                    < self.max_concurrency_per_key
-                )
-            )
+        with self._lock:
+            now = datetime.now(UTC)
 
-    def _require_key(
+            count = 0
+
+            for key in self._keys.values():
+
+                if key.status == APIKeyStatus.DISABLED:
+                    continue
+
+                if key.status == APIKeyStatus.FAILED:
+                    continue
+
+                if key.status == APIKeyStatus.COOLDOWN and (
+                    key.cooldown_until is not None
+                    and key.cooldown_until > now
+                ):
+                    continue
+
+                count += 1
+
+            return count
+
+    def has_available_key(self) -> bool:
+        """
+        Return True if at least one API key is currently usable.
+        """
+
+        return self.available_count() > 0
+
+
+class APIKeyLease:
+    """
+    Runtime lease returned by APIKeyPool.acquire().
+
+    Attributes:
+        key:
+            Actual API key string.
+
+        key_id:
+            Stable identifier of the configured key.
+    """
+
+    __slots__ = (
+        "key",
+        "key_id",
+    )
+
+    def __init__(
         self,
+        *,
         key: str,
-    ) -> ApiKeyState:
-        try:
-            return self._keys[key]
-        except KeyError:
-            raise KeyError(
-                f"Unknown API key: {key}"
-            ) from None
+        key_id: str,
+    ) -> None:
+        self.key = key
+        self.key_id = key_id

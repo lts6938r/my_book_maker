@@ -46,7 +46,15 @@ class LogContext:
     api_key_id: str | None = None
     request_id: str | None = None
 
-
+def current_log_context() -> LogContext:
+    return LogContext(
+        task_id=task_id_var.get(),
+        chapter_id=chapter_id_var.get(),
+        worker_id=worker_id_var.get(),
+        api_key_id=api_key_id_var.get(),
+        request_id=request_id_var.get(),
+    )
+    
 @contextmanager
 def log_context(
     *,

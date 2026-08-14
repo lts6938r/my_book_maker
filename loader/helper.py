@@ -22,7 +22,7 @@ class EPUBBookLoaderHelper:
         If a following sibling with class 'bbm-translated' exists, update it instead
         of inserting a new node (avoid duplicate translations).
         """
-        from bs4 import Tag, NavigableString, BeautifulSoup
+        from bs4 import BeautifulSoup, NavigableString, Tag
 
         # normalize text
         t_text = "" if t_text is None else str(t_text)

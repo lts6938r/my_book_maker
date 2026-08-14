@@ -1,11 +1,22 @@
 """
-Task integration layer: bridges task_system.py with business logic.
+Task integration layer.
 
-This module provides:
-- Stateless translation functions
-- Task builders for JSON files
-- Result processors for idempotent writes
-- Progress tracking compatible with tqdm
+Runtime execution unit:
+    ChapterTask
+        -> TaskQueue
+        -> WorkerPool
+        -> JSONFileTaskExecutor
+        -> TranslationGateway
+        -> chapter JSON result
+
+Important architectural rules:
+- ChapterTask is the only runtime execution unit.
+- Task is never created/enqueued by this module.
+- WorkerPool owns retry scheduling.
+- JSONFileTaskExecutor performs exactly one chapter execution attempt.
+- TranslationGateway performs one actual translation request.
+- This module does not implement retry loops.
+- JSON is result/output storage only; task state belongs to Repository.
 """
 
 from __future__ import annotations
@@ -19,32 +30,31 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from persistence.repository import ChapterRepository, TaskRepository
-from retry.policy import RetryPolicy
-from task_system import (
-    ChapterTask,
-    TaskExecutionResult,
-)
-from translation.observability import (
-    get_logger,
-)
+from task_system import ChapterTask, TaskExecutionResult
+from translation.observability import get_logger
+from translation.translation_gateway import TranslationGateway
 
 logger = get_logger(__name__)
 
 
-class TranslationParagraph:
-    """Wrapper for a single paragraph translation request."""
+# ============================================================================
+# Paragraph model
+# ============================================================================
 
-    def __init__(self, original_text: str, item_dict: dict, item_index: int):
-        """
-        Args:
-            original_text: The text to translate
-            item_dict: Reference to the JSON item dict (to store result in-place)
-            item_index: Index in the JSON array (for progress tracking)
-        """
+
+class TranslationParagraph:
+    """Internal representation of one untranslated JSON paragraph."""
+
+    def __init__(
+        self,
+        original_text: str,
+        item_dict: dict[str, Any],
+        item_index: int,
+    ) -> None:
         self.original_text = original_text
         self.item_dict = item_dict
         self.item_index = item_index
+
         self.translated_text: str | None = None
         self.error: str | None = None
 
@@ -56,9 +66,14 @@ class ParagraphTranslationResult:
     key_id: str | None = None
 
 
+# ============================================================================
+# Translation boundary
+# ============================================================================
+
+
 def translate_paragraph(
-    original_text: str,
-    translator: Any,
+    text: str,
+    gateway: TranslationGateway,
     language: str,
     *,
     task_id: str | None = None,
@@ -66,68 +81,46 @@ def translate_paragraph(
     worker_id: str | None = None,
 ) -> ParagraphTranslationResult:
     """
-    Execute one translation request.
+    Perform exactly one translation request.
 
-    Observability metadata is attached to the result.
+    No retry happens here.
+
+    Retry responsibility belongs to WorkerPool / TaskEngine.
     """
 
-    if not original_text or not original_text.strip():
-        return ParagraphTranslationResult(
-            translated_text=original_text,
-            worker_id=worker_id,
-        )
+    translated_text = gateway.translate(
+        text,
+        language,
+    )
 
-    try:
-        result = translator.translate(original_text)
+    if translated_text is None:
+        raise RuntimeError("Translation gateway returned None")
 
-        key_id = None
+    translated_text = str(translated_text)
 
-        # New translator API:
-        #
-        # (
-        #     translated_text,
-        #     key_id,
-        # )
-        if isinstance(result, tuple):
-            translated_text = result[0]
+    if not translated_text.strip():
+        raise RuntimeError("Translation gateway returned empty text")
 
-            if len(result) > 1:
-                key_id = result[1]
+    return ParagraphTranslationResult(
+        translated_text=translated_text,
+        worker_id=worker_id,
+        key_id=None,
+    )
 
-        else:
-            # Backward compatibility with existing
-            # translators.
-            translated_text = result
 
-        if isinstance(
-            translated_text,
-            bytes,
-        ):
-            translated_text = translated_text.decode(
-                "utf-8",
-                errors="replace",
-            )
-
-        if translated_text is None:
-            raise RuntimeError("Translator returned None")
-
-        translated_text = str(translated_text)
-
-        if not translated_text.strip():
-            raise RuntimeError("Translator returned empty result")
-
-        return ParagraphTranslationResult(
-            translated_text=translated_text,
-            worker_id=worker_id,
-            key_id=key_id,
-        )
-
-    except Exception as exc:
-        raise RuntimeError(f"Translation error: {exc}") from exc
+# ============================================================================
+# JSON task builder
+# ============================================================================
 
 
 class JSONTaskBuilder:
-    """Build ChapterTask objects from JSON files."""
+    """
+    Build internal paragraph work from a chapter JSON file.
+
+    This class does NOT create ChapterTask objects.
+
+    ChapterTask lifecycle is managed by the task system/repository layer.
+    """
 
     @staticmethod
     def build_translation_tasks_from_json(
@@ -135,37 +128,60 @@ class JSONTaskBuilder:
         chapter_id: str,
     ) -> tuple[list[TranslationParagraph], list[dict[str, Any]]]:
         """
-        Load JSON file and build translation tasks.
+        Load a chapter JSON file.
 
-        Invalid entries are preserved in the original list instead of being
-        silently removed.
+        Existing translations are skipped, but their original JSON entries
+        remain untouched in the returned item list.
         """
-        if not os.path.exists(json_path):
-            raise FileNotFoundError(f"JSON file not found: {json_path}")
 
-        with open(json_path, encoding="utf-8") as f:
-            items = json.load(f)
+        path = Path(json_path)
+
+        if not path.exists():
+            raise FileNotFoundError(
+                f"JSON file not found: {json_path}"
+            )
+
+        try:
+            with path.open("r", encoding="utf-8") as file:
+                items = json.load(file)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Invalid JSON in chapter file: {json_path}"
+            ) from exc
 
         if not isinstance(items, list):
             raise ValueError(
-                f"Expected JSON root to be list, got {type(items).__name__}"
+                f"Expected JSON root to be list, "
+                f"got {type(items).__name__}"
             )
 
         tasks: list[TranslationParagraph] = []
 
-        for idx, item in enumerate(items):
+        for index, item in enumerate(items):
             if not isinstance(item, dict):
-                print(f"[Warn] {json_path}: item {idx} is not an object; skipping")
+                logger.warning(
+                    "invalid_json_item path=%s item_index=%s",
+                    json_path,
+                    index,
+                )
                 continue
 
-            if item.get("translated") not in (None, ""):
+            translated = item.get("translated")
+
+            if translated not in (None, ""):
                 continue
 
             original = item.get("original", "")
 
             if not isinstance(original, str):
-                print(
-                    f"[Warn] {json_path}: item {idx} has non-string original; skipping"
+                logger.warning(
+                    "invalid_original_text "
+                    "path=%s "
+                    "chapter_id=%s "
+                    "item_index=%s",
+                    json_path,
+                    chapter_id,
+                    index,
                 )
                 continue
 
@@ -176,15 +192,20 @@ class JSONTaskBuilder:
                 TranslationParagraph(
                     original_text=original,
                     item_dict=item,
-                    item_index=idx,
+                    item_index=index,
                 )
             )
 
         return tasks, items
 
 
+# ============================================================================
+# Result processor
+# ============================================================================
+
+
 class ResultProcessor:
-    """Process and persist translation results."""
+    """Apply translation results to JSON data and persist them atomically."""
 
     @staticmethod
     def apply_translation_to_json_item(
@@ -192,134 +213,207 @@ class ResultProcessor:
         translation_result: str,
     ) -> None:
         """
-        Apply translation result to JSON item dict (idempotent write).
+        Apply a translation exactly once.
 
-        Args:
-            para: TranslationParagraph with item_dict reference
-            translation_result: Translated text
+        If another execution already populated the field, the existing
+        translation wins.
         """
-        # Idempotent: check if already set
-        if para.item_dict.get("translated") not in (None, ""):
-            return  # Already has a translation
 
-        # Store translation
+        existing = para.item_dict.get("translated")
+
+        if existing not in (None, ""):
+            return
+
         if isinstance(translation_result, bytes):
-            translation_result = translation_result.decode("utf-8", errors="replace")
+            translation_result = translation_result.decode(
+                "utf-8",
+                errors="replace",
+            )
 
-        para.item_dict["translated"] = (
-            str(translation_result) if translation_result else None
-        )
+        value = str(translation_result).strip()
+
+        if not value:
+            raise ValueError(
+                f"Empty translation for paragraph {para.item_index}"
+            )
+
+        para.item_dict["translated"] = value
+        para.translated_text = value
 
     @staticmethod
     def save_json_file_atomically(
         json_path: str,
-        items: list,
+        items: list[dict[str, Any]],
     ) -> None:
         """
-        Save JSON file with atomic write (write to temp, then rename).
+        Atomically replace the chapter JSON.
 
-        Args:
-            json_path: Path to JSON file
-            items: Full list of items to save
+        The write sequence is:
+
+            temp file
+                |
+                v
+            flush + fsync
+                |
+                v
+            os.replace()
+
+        Therefore readers never observe a partially written JSON document.
         """
-        parent = os.path.dirname(os.path.abspath(json_path))
 
-        fd, temp_path = tempfile.mkstemp(
-            prefix=".translation-",
-            suffix=".tmp",
-            dir=parent,
-        )
+        target = Path(json_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        fd: int | None = None
+        temp_path: str | None = None
 
         try:
+            fd, temp_path = tempfile.mkstemp(
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                dir=str(target.parent),
+            )
+
             with os.fdopen(
                 fd,
                 "w",
                 encoding="utf-8",
-            ) as f:
+            ) as file:
+                fd = None
+
                 json.dump(
                     items,
-                    f,
+                    file,
                     ensure_ascii=False,
                     indent=2,
                 )
 
+                file.flush()
+                os.fsync(file.fileno())
+
             os.replace(
                 temp_path,
-                json_path,
+                target,
             )
 
-        except Exception as exc:
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+            temp_path = None
 
-            raise RuntimeError(f"Failed to save JSON: {exc}") from exc
-        try:
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(items, f, ensure_ascii=False, indent=2)
-            # Atomic rename
-            os.replace(temp_path, json_path)
-        except Exception as e:
-            # Clean up temp file
-            if os.path.exists(temp_path):
+        except Exception as exc:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+            if temp_path is not None:
                 try:
                     os.remove(temp_path)
-                except Exception:
+                except OSError:
                     pass
-            raise RuntimeError(f"Failed to save JSON: {e}") from e
+
+            raise RuntimeError(
+                f"Failed to atomically save JSON: {json_path}"
+            ) from exc
+
+
+# ============================================================================
+# Chapter executor
+# ============================================================================
 
 
 class JSONFileTaskExecutor:
     """
-    Execute translation work for one JSON chapter.
+    Execute exactly one ChapterTask attempt.
 
-    One JSON file corresponds to one ChapterTask.
+    This class intentionally does NOT:
+    - create Task objects;
+    - enqueue tasks;
+    - retry;
+    - modify Parent Task state;
+    - own WorkerPool;
+    - own API key selection;
+    - own rate limiting.
 
-    The ChapterTask is the persisted/recoverable unit.
+    The execution chain is:
 
-    Paragraphs remain an internal implementation detail and
-    are translated sequentially inside the chapter executor.
+        WorkerPool
+            |
+            | ChapterTask
+            v
+        create_chapter_handler()
+            |
+            v
+        execute_chapter()
+            |
+            v
+        TranslationGateway
+            |
+            v
+        chapter JSON output
+
+    WorkerPool decides whether a failed execution should be retried.
     """
 
     def __init__(
         self,
         json_path: str,
-        translator: Any,
+        translator: Any | None,
         language: str,
         task_id: str,
         chapter_id: str | None = None,
         chapter_index: int = 0,
-        retry_policy: RetryPolicy | None = None,
-        repository: TaskRepository | None = None,
-        chapter_repository: ChapterRepository | None = None,
-    ):
-        self.json_path = json_path
+        *,
+        translation_gateway: TranslationGateway | None = None,
+    ) -> None:
+        self.json_path = str(json_path)
         self.translator = translator
         self.language = language
 
         self.task_id = task_id
-
         self.chapter_id = chapter_id or Path(json_path).stem
-
         self.chapter_index = chapter_index
 
-        self.retry_policy = retry_policy or RetryPolicy()
+        self.translation_gateway = translation_gateway
 
-        self.repository = repository
-        self.chapter_repository = chapter_repository
+        self.items: list[dict[str, Any]] = []
+        self.tasks: list[TranslationParagraph] = []
+        self.task_by_id: dict[int, TranslationParagraph] = {}
 
-        self.items: list = []
+        # One executor instance represents one chapter.
+        #
+        # This lock prevents two threads sharing this executor instance
+        # from loading/modifying/persisting the same in-memory JSON state
+        # simultaneously.
+        self._execution_lock = threading.Lock()
 
-        self.tasks = []
+        self._loaded = False
 
-        self.task_by_id: dict = {}
+    # ------------------------------------------------------------------
+    # Gateway
+    # ------------------------------------------------------------------
 
-        self._persist_lock = threading.Lock()
+    def _get_gateway(self) -> TranslationGateway:
+        """
+        Return the configured translation gateway.
 
-    # =========================================================
-    # Load
-    # =========================================================
+        The gateway is now the sole translation boundary.
+
+        A legacy translator may still be supplied temporarily for callers
+        that have not yet migrated, but this executor itself does not
+        implement translator compatibility logic.
+        """
+
+        if self.translation_gateway is None:
+            raise RuntimeError(
+                "JSONFileTaskExecutor requires a TranslationGateway"
+            )
+
+        return self.translation_gateway
+
+    # ------------------------------------------------------------------
+    # Logging
+    # ------------------------------------------------------------------
+
     def _log_translation(
         self,
         *,
@@ -343,75 +437,73 @@ class JSONFileTaskExecutor:
             key_id,
         )
 
+    # ------------------------------------------------------------------
+    # Load
+    # ------------------------------------------------------------------
+
     def load_tasks(self) -> int:
         """
-        Load JSON translation items.
+        Load untranslated paragraphs from the chapter JSON.
 
-        This does not create ChapterTask objects.
-        ChapterTask is created by TaskManager / CLI.
+        This method does not create or persist ChapterTask state.
         """
-        self.tasks, self.items = JSONTaskBuilder.build_translation_tasks_from_json(
+
+        (
+            self.tasks,
+            self.items,
+        ) = JSONTaskBuilder.build_translation_tasks_from_json(
             self.json_path,
             self.chapter_id,
         )
 
-        self.task_by_id = {task.item_index: task for task in self.tasks}
+        self.task_by_id = {
+            paragraph.item_index: paragraph
+            for paragraph in self.tasks
+        }
+
+        self._loaded = True
 
         return len(self.tasks)
 
-    # =========================================================
-    # Chapter handler
-    # =========================================================
+    # ------------------------------------------------------------------
+    # WorkerPool handler
+    # ------------------------------------------------------------------
 
-    def create_chapter_handler(
-        self,
-    ) -> Callable:
+    def create_chapter_handler(self) -> Callable[
+        [ChapterTask, Any, str],
+        TaskExecutionResult,
+    ]:
         """
-        Create WorkerPool handler.
+        Create the canonical WorkerPool handler.
 
-        worker_id belongs to the concrete Worker,
-        not the WorkerPool.
+        Contract:
+
+            handler(
+                chapter_task,
+                worker_pool,
+                worker_id,
+            ) -> TaskExecutionResult
+
+        No retry policy is implemented here.
         """
 
         def handler(
             chapter_task: ChapterTask,
-            worker_pool,
-            worker_id: str | None = None,
-        ):
-            try:
-                return self.execute_chapter(
-                    chapter_task=chapter_task,
-                    worker_id=worker_id,
-                )
+            worker_pool: Any,
+            worker_id: str,
+        ) -> TaskExecutionResult:
+            _ = worker_pool
 
-            except Exception as exc:
-                error = str(exc)
-
-                chapter_task.error = error
-
-                retry_count = int(
-                    getattr(
-                        chapter_task,
-                        "retry_count",
-                        0,
-                    )
-                )
-
-                should_retry = self.retry_policy.should_retry(
-                    error,
-                    retry_count,
-                )
-
-                if should_retry:
-                    return TaskExecutionResult.retry_result(error)
-
-                return TaskExecutionResult.failure_result(error)
+            return self.execute_chapter(
+                chapter_task=chapter_task,
+                worker_id=worker_id,
+            )
 
         return handler
 
-    # =========================================================
+    # ------------------------------------------------------------------
     # Chapter execution
-    # =========================================================
+    # ------------------------------------------------------------------
 
     def execute_chapter(
         self,
@@ -419,98 +511,144 @@ class JSONFileTaskExecutor:
         worker_id: str | None = None,
     ) -> TaskExecutionResult:
         """
-        Translate all unfinished paragraphs.
+        Execute one ChapterTask.
 
-        Observability context:
+        One invocation represents one execution attempt.
 
-            task_id
-            chapter_id
-            worker_id
-            key_id
+        Any exception is converted into FAILURE.
+
+        WorkerPool is responsible for deciding whether that failure should
+        become a retry.
         """
 
-        if not self.tasks:
-            self.load_tasks()
-
-        if not self.tasks:
-            self.persist_results()
-
-            return TaskExecutionResult.success_result()
-
-        for para in self.tasks:
-            if self._paragraph_already_translated(para):
-                continue
-
-            result = translate_paragraph(
-                para.original_text,
-                self.translator,
-                self.language,
-                task_id=self.task_id,
-                chapter_id=self.chapter_id,
-                worker_id=worker_id,
+        if chapter_task.task_id != self.task_id:
+            return TaskExecutionResult.failure_result(
+                "ChapterTask task_id does not match executor task_id"
             )
 
-            ResultProcessor.apply_translation_to_json_item(
-                para,
-                result.translated_text,
+        if chapter_task.chapter_id != self.chapter_id:
+            return TaskExecutionResult.failure_result(
+                "ChapterTask chapter_id does not match executor chapter_id"
             )
 
-            self._log_translation(
-                para=para,
-                worker_id=worker_id,
-                key_id=result.key_id,
-            )
+        with self._execution_lock:
+            try:
+                if not self._loaded:
+                    self.load_tasks()
 
-        self.persist_results()
+                # Nothing remains to translate.
+                #
+                # This is a valid idempotent success. It can happen after
+                # recovery when the previous attempt already persisted the
+                # complete chapter before the process crashed.
+                if not self.tasks:
+                    return self._complete_empty_or_finished_chapter()
+
+                gateway = self._get_gateway()
+
+                for para in self.tasks:
+                    if self._paragraph_already_translated(para):
+                        continue
+
+                    result = translate_paragraph(
+                        para.original_text,
+                        gateway,
+                        self.language,
+                        task_id=self.task_id,
+                        chapter_id=self.chapter_id,
+                        worker_id=worker_id,
+                    )
+
+                    ResultProcessor.apply_translation_to_json_item(
+                        para,
+                        result.translated_text,
+                    )
+
+                    self._log_translation(
+                        para=para,
+                        worker_id=worker_id,
+                        key_id=result.key_id,
+                    )
+
+                self.persist_results()
+
+                return TaskExecutionResult.success_result()
+
+            except Exception as exc:
+                error = (
+                    f"chapter execution failed "
+                    f"task_id={self.task_id} "
+                    f"chapter_id={self.chapter_id}: "
+                    f"{exc}"
+                )
+
+                logger.exception(
+                    "chapter_execution_failed "
+                    "task_id=%s "
+                    "chapter_id=%s "
+                    "worker_id=%s",
+                    self.task_id,
+                    self.chapter_id,
+                    worker_id,
+                )
+
+                return TaskExecutionResult.failure_result(error)
+
+    def _complete_empty_or_finished_chapter(
+        self,
+    ) -> TaskExecutionResult:
+        """
+        Handle a chapter that contains no remaining translation work.
+
+        The JSON file is intentionally not rewritten when no changes are
+        necessary.
+        """
 
         return TaskExecutionResult.success_result()
 
-    # =========================================================
+    # ------------------------------------------------------------------
     # Idempotency
-    # =========================================================
+    # ------------------------------------------------------------------
 
     @staticmethod
     def _paragraph_already_translated(
-        para: Any,
+        para: TranslationParagraph,
     ) -> bool:
         """
-        Detect whether a paragraph already contains a
-        persisted translation.
+        Check the actual JSON item rather than attributes on the wrapper.
 
-        This method intentionally supports several common
-        field names because the existing JSON model may differ.
+        TranslationParagraph stores the source JSON object in item_dict.
         """
 
-        for attr in (
-            "translated",
-            "translation",
-            "translated_text",
-        ):
-            value = getattr(
-                para,
-                attr,
-                None,
-            )
+        value = para.item_dict.get("translated")
 
-            if isinstance(value, bool):
-                if value:
-                    return True
+        if isinstance(value, str):
+            return bool(value.strip())
 
-            elif isinstance(value, str) and value.strip():
-                return True
+        return value is not None
 
-        return False
-
-    # =========================================================
+    # ------------------------------------------------------------------
     # Persistence
-    # =========================================================
+    # ------------------------------------------------------------------
 
     def persist_results(self) -> None:
         """
-        Atomically persist chapter JSON.
+        Persist the complete chapter JSON atomically.
+
+        Task/ChapterTask state is NOT stored here.
         """
-        with self._persist_lock:
-            ResultProcessor.save_json_file_atomically(
-                self.json_path,
-                self.items,
-            )
+
+        ResultProcessor.save_json_file_atomically(
+            self.json_path,
+            self.items,
+        )
+
+
+__all__ = [
+    "JSONFileTaskExecutor",
+    "JSONTaskBuilder",
+    "ParagraphTranslationResult",
+    "ResultProcessor",
+    "TranslationParagraph",
+    "translate_paragraph",
+]

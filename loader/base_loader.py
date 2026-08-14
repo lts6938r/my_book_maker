@@ -18,9 +18,6 @@ class BaseBookLoader(ABC):
     def load_state(self):
         pass
 
-    @abstractmethod
-    def _save_temp_book(self):
-        pass
 
     @abstractmethod
     def _save_progress(self):

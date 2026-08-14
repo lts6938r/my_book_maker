@@ -1,20 +1,30 @@
 from __future__ import annotations
 
-import json
 import signal
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import Enum
-from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import ClassVar
 
 from retry.policy import RetryPolicy
 
+# ============================================================================
+# Status
+# ============================================================================
+
 
 class TaskStatus(str, Enum):
+    """
+    Parent Task status.
+
+    IMPORTANT:
+        Parent Task is an aggregate object only.
+        It is NOT a runtime execution unit and must never enter TaskQueue.
+    """
+
     PENDING = "PENDING"
     RUNNING = "RUNNING"
     RETRYING = "RETRYING"
@@ -25,6 +35,10 @@ class TaskStatus(str, Enum):
 
 
 class ChapterTaskStatus(str, Enum):
+    """
+    ChapterTask is the only runtime execution unit.
+    """
+
     PENDING = "PENDING"
     RUNNING = "RUNNING"
     RETRYING = "RETRYING"
@@ -34,8 +48,13 @@ class ChapterTaskStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+# ============================================================================
+# State machines
+# ============================================================================
+
+
 class TaskStateMachine:
-    _valid_transitions: ClassVar = {
+    _valid_transitions: ClassVar[dict[TaskStatus, set[TaskStatus]]] = {
         TaskStatus.PENDING: {
             TaskStatus.RUNNING,
             TaskStatus.CANCELLED,
@@ -47,170 +66,279 @@ class TaskStateMachine:
             TaskStatus.PAUSED,
             TaskStatus.CANCELLED,
         },
-        TaskStatus.RETRYING: {TaskStatus.RUNNING, TaskStatus.CANCELLED},
+        TaskStatus.RETRYING: {
+            TaskStatus.RUNNING,
+            TaskStatus.CANCELLED,
+        },
         TaskStatus.SUCCESS: set(),
-        TaskStatus.FAILED: {TaskStatus.RETRYING, TaskStatus.CANCELLED},
-        TaskStatus.PAUSED: {TaskStatus.RUNNING, TaskStatus.CANCELLED},
+        TaskStatus.FAILED: {
+            TaskStatus.RETRYING,
+            TaskStatus.CANCELLED,
+        },
+        TaskStatus.PAUSED: {
+            TaskStatus.RUNNING,
+            TaskStatus.CANCELLED,
+        },
         TaskStatus.CANCELLED: set(),
     }
 
     @classmethod
-    def can_transition(cls, from_status: TaskStatus, to_status: TaskStatus) -> bool:
+    def can_transition(
+        cls,
+        from_status: TaskStatus,
+        to_status: TaskStatus,
+    ) -> bool:
         return to_status in cls._valid_transitions.get(from_status, set())
+
+
+class ChapterTaskStateMachine:
+    _valid_transitions: ClassVar[
+        dict[ChapterTaskStatus, set[ChapterTaskStatus]]
+    ] = {
+        ChapterTaskStatus.PENDING: {
+            ChapterTaskStatus.RUNNING,
+            ChapterTaskStatus.CANCELLED,
+        },
+        ChapterTaskStatus.RUNNING: {
+            ChapterTaskStatus.SUCCESS,
+            ChapterTaskStatus.FAILED,
+            ChapterTaskStatus.RETRYING,
+            ChapterTaskStatus.PAUSED,
+            ChapterTaskStatus.CANCELLED,
+        },
+        ChapterTaskStatus.RETRYING: {
+            ChapterTaskStatus.RUNNING,
+            ChapterTaskStatus.CANCELLED,
+        },
+        ChapterTaskStatus.SUCCESS: set(),
+        ChapterTaskStatus.FAILED: {
+            ChapterTaskStatus.RETRYING,
+            ChapterTaskStatus.CANCELLED,
+        },
+        ChapterTaskStatus.PAUSED: {
+            ChapterTaskStatus.RUNNING,
+            ChapterTaskStatus.CANCELLED,
+        },
+        ChapterTaskStatus.CANCELLED: set(),
+    }
+
+    @classmethod
+    def can_transition(
+        cls,
+        from_status: ChapterTaskStatus,
+        to_status: ChapterTaskStatus,
+    ) -> bool:
+        return to_status in cls._valid_transitions.get(from_status, set())
+
+
+# ============================================================================
+# Parent Task
+# ============================================================================
 
 
 @dataclass
 class Task:
+    """
+    Parent Task / aggregate task.
+
+    This object describes an entire book translation task.
+
+    It MUST NOT be submitted to TaskQueue or WorkerPool.
+
+    Parent status is eventually derived from persisted ChapterTask states by
+    TaskRepository.refresh_task_progress().
+    """
+
     task_id: str
     book_id: str
     total_chapters: int = 0
+
     status: TaskStatus = TaskStatus.PENDING
+
     completed_chapters: int = 0
     failed_chapters: int = 0
+
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     started_at: datetime | None = None
     finished_at: datetime | None = None
-    error: str | None = None
-    retry_count: int = 0
-    chapter_ids: list[str] = field(default_factory=list)
 
+    error: str | None = None
+
+    @classmethod
     def create_translation_task(
+        cls,
         task_id: str,
         book_id: str,
         total_chapters: int,
-    ):
-        task = Task(
+    ) -> Task:
+        return cls(
             task_id=task_id,
             book_id=book_id,
             total_chapters=total_chapters,
-            status=TaskStatus.PENDING,
         )
 
-        return task
-
     def transition_to(self, new_status: TaskStatus) -> None:
-        if not TaskStateMachine.can_transition(self.status, new_status):
-            raise ValueError(
-                f"Invalid state transition: {self.status.value} -> {new_status.value}"
-            )
-        self.status = new_status
-
-        if new_status == TaskStatus.RUNNING and self.started_at is None:
-            self.started_at = datetime.now(UTC)
-        if new_status in {TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.CANCELLED}:
-            self.finished_at = datetime.now(UTC)
-        self.updated_at = datetime.now(UTC)
-
-    def mark_chapter_completed(self, chapter_id: str) -> None:
-        if chapter_id in self.chapter_ids:
+        if self.status == new_status:
             return
 
-        self.chapter_ids.append(chapter_id)
-        self.completed_chapters += 1
+        if not TaskStateMachine.can_transition(
+            self.status,
+            new_status,
+        ):
+            raise ValueError(
+                f"Invalid task state transition: "
+                f"{self.status.value} -> {new_status.value}"
+            )
 
-        if self.total_chapters > 0 and self.completed_chapters >= self.total_chapters:
-            if self.status != TaskStatus.SUCCESS:
-                self.transition_to(TaskStatus.SUCCESS)
+        now = datetime.now(UTC)
+
+        self.status = new_status
+        self.updated_at = now
+
+        if new_status == TaskStatus.RUNNING and self.started_at is None:
+            self.started_at = now
+
+        if new_status in {
+            TaskStatus.SUCCESS,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }:
+            self.finished_at = now
 
     def to_dict(self) -> dict[str, object]:
         return {
             "task_id": self.task_id,
             "book_id": self.book_id,
-            "status": self.status.value,
             "total_chapters": self.total_chapters,
+            "status": self.status.value,
             "completed_chapters": self.completed_chapters,
             "failed_chapters": self.failed_chapters,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
-            "started_at": self.started_at.isoformat() if self.started_at else None,
-            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+            "started_at": (
+                self.started_at.isoformat()
+                if self.started_at
+                else None
+            ),
+            "finished_at": (
+                self.finished_at.isoformat()
+                if self.finished_at
+                else None
+            ),
             "error": self.error,
-            "retry_count": self.retry_count,
-            "chapter_ids": self.chapter_ids,
         }
 
     @classmethod
     def from_dict(cls, payload: dict[str, object]) -> Task:
-        obj = cls(
+        task = cls(
             task_id=str(payload["task_id"]),
             book_id=str(payload["book_id"]),
-            total_chapters=int(payload.get("total_chapters", 0)),
-            status=TaskStatus(str(payload.get("status", TaskStatus.PENDING.value))),
-            completed_chapters=int(payload.get("completed_chapters", 0)),
-            failed_chapters=int(payload.get("failed_chapters", 0)),
-            error=payload.get("error"),
-            retry_count=int(payload.get("retry_count", 0)),
-            chapter_ids=list(payload.get("chapter_ids", [])),
+            total_chapters=int(
+                payload.get("total_chapters", 0)
+            ),
+            status=TaskStatus(
+                str(
+                    payload.get(
+                        "status",
+                        TaskStatus.PENDING.value,
+                    )
+                )
+            ),
+            completed_chapters=int(
+                payload.get("completed_chapters", 0)
+            ),
+            failed_chapters=int(
+                payload.get("failed_chapters", 0)
+            ),
+            error=(
+                str(payload["error"])
+                if payload.get("error") is not None
+                else None
+            ),
         )
 
         created_at = payload.get("created_at")
         if created_at:
-            obj.created_at = datetime.fromisoformat(str(created_at))
+            task.created_at = datetime.fromisoformat(
+                str(created_at)
+            )
 
         updated_at = payload.get("updated_at")
         if updated_at:
-            obj.updated_at = datetime.fromisoformat(str(updated_at))
+            task.updated_at = datetime.fromisoformat(
+                str(updated_at)
+            )
+
         started_at = payload.get("started_at")
         if started_at:
-            obj.started_at = datetime.fromisoformat(str(started_at))
+            task.started_at = datetime.fromisoformat(
+                str(started_at)
+            )
 
         finished_at = payload.get("finished_at")
         if finished_at:
-            obj.finished_at = datetime.fromisoformat(str(finished_at))
+            task.finished_at = datetime.fromisoformat(
+                str(finished_at)
+            )
 
-        return obj
+        return task
+
+
+# ============================================================================
+# ChapterTask
+# ============================================================================
 
 
 @dataclass
 class ChapterTask:
+    """
+    The ONLY runtime execution unit.
+
+    Lifecycle:
+
+        PENDING
+            ↓
+        RUNNING
+            ├── SUCCESS
+            ├── FAILED
+            └── RETRYING → RUNNING
+    """
+
     chapter_id: str
     task_id: str
+
     status: ChapterTaskStatus = ChapterTaskStatus.PENDING
+
     retry_count: int = 0
 
+    created_at: datetime = field(
+        default_factory=lambda: datetime.now(UTC)
+    )
+    updated_at: datetime = field(
+        default_factory=lambda: datetime.now(UTC)
+    )
+
     started_at: datetime | None = None
-    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime | None = None
 
     error: str | None = None
     result_path: str | None = None
 
+    @property
+    def execution_id(self) -> str:
+        return f"{self.task_id}:{self.chapter_id}"
+
     def transition_to(
         self,
         new_status: ChapterTaskStatus,
     ) -> None:
-        valid = {
-            ChapterTaskStatus.PENDING: {
-                ChapterTaskStatus.RUNNING,
-                ChapterTaskStatus.CANCELLED,
-            },
-            ChapterTaskStatus.RUNNING: {
-                ChapterTaskStatus.SUCCESS,
-                ChapterTaskStatus.FAILED,
-                ChapterTaskStatus.RETRYING,
-                ChapterTaskStatus.PAUSED,
-                ChapterTaskStatus.CANCELLED,
-            },
-            ChapterTaskStatus.RETRYING: {
-                ChapterTaskStatus.RUNNING,
-                ChapterTaskStatus.CANCELLED,
-            },
-            ChapterTaskStatus.SUCCESS: set(),
-            ChapterTaskStatus.FAILED: {
-                ChapterTaskStatus.RETRYING,
-                ChapterTaskStatus.CANCELLED,
-            },
-            ChapterTaskStatus.PAUSED: {
-                ChapterTaskStatus.RUNNING,
-                ChapterTaskStatus.CANCELLED,
-            },
-            ChapterTaskStatus.CANCELLED: set(),
-        }
+        if self.status == new_status:
+            return
 
-        if new_status not in valid.get(
+        if not ChapterTaskStateMachine.can_transition(
             self.status,
-            set(),
+            new_status,
         ):
             raise ValueError(
                 f"Invalid chapter state transition: "
@@ -222,7 +350,10 @@ class ChapterTask:
         self.status = new_status
         self.updated_at = now
 
-        if new_status == ChapterTaskStatus.RUNNING and self.started_at is None:
+        if (
+            new_status == ChapterTaskStatus.RUNNING
+            and self.started_at is None
+        ):
             self.started_at = now
 
         if new_status in {
@@ -232,17 +363,60 @@ class ChapterTask:
         }:
             self.finished_at = now
 
+    def mark_running(self) -> None:
+        self.transition_to(
+            ChapterTaskStatus.RUNNING
+        )
+
+    def mark_retrying(
+        self,
+        error: str | None = None,
+    ) -> None:
+        self.error = error
+        self.retry_count += 1
+        self.transition_to(
+            ChapterTaskStatus.RETRYING
+        )
+
+    def mark_success(
+        self,
+        result_path: str | None = None,
+    ) -> None:
+        self.result_path = result_path
+        self.error = None
+        self.transition_to(
+            ChapterTaskStatus.SUCCESS
+        )
+
+    def mark_failed(
+        self,
+        error: str,
+    ) -> None:
+        self.error = error
+        self.transition_to(
+            ChapterTaskStatus.FAILED
+        )
+
     def to_dict(self) -> dict[str, object]:
         return {
             "chapter_id": self.chapter_id,
             "task_id": self.task_id,
             "status": self.status.value,
             "retry_count": self.retry_count,
-            "started_at": (self.started_at.isoformat() if self.started_at else None),
-            "finished_at": (self.finished_at.isoformat() if self.finished_at else None),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+            "started_at": (
+                self.started_at.isoformat()
+                if self.started_at
+                else None
+            ),
+            "finished_at": (
+                self.finished_at.isoformat()
+                if self.finished_at
+                else None
+            ),
             "error": self.error,
             "result_path": self.result_path,
-            "updated_at": (self.updated_at.isoformat() if self.updated_at else None),
         }
 
     @classmethod
@@ -250,7 +424,7 @@ class ChapterTask:
         cls,
         payload: dict[str, object],
     ) -> ChapterTask:
-        obj = cls(
+        chapter_task = cls(
             chapter_id=str(payload["chapter_id"]),
             task_id=str(payload["task_id"]),
             status=ChapterTaskStatus(
@@ -262,470 +436,50 @@ class ChapterTask:
                 )
             ),
             retry_count=int(
-                payload.get(
-                    "retry_count",
-                    0,
-                )
+                payload.get("retry_count", 0)
             ),
-            error=payload.get("error"),
-            result_path=payload.get("result_path"),
+            error=(
+                str(payload["error"])
+                if payload.get("error") is not None
+                else None
+            ),
+            result_path=(
+                str(payload["result_path"])
+                if payload.get("result_path") is not None
+                else None
+            ),
         )
 
-        started_at = payload.get("started_at")
-
-        if started_at:
-            obj.started_at = datetime.fromisoformat(str(started_at))
-
-        finished_at = payload.get("finished_at")
-
-        if finished_at:
-            obj.finished_at = datetime.fromisoformat(str(finished_at))
-
-        updated_at = payload.get("updated_at")
-
-        if updated_at:
-            obj.updated_at = datetime.fromisoformat(str(updated_at))
-
-        return obj
-
-
-class JsonTaskRepository:
-    """A lightweight repository for the first refactor stage.
-
-    It keeps the current JSON-based output model, but centralizes task persistence
-    behind a repository interface so the rest of the system can evolve without
-    reading JSON files directly.
-    """
-
-    def __init__(self, file_path: str | Path):
-        self.file_path = Path(file_path)
-        self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.file_path.exists():
-            self._write_state({"tasks": {}, "chapters": {}})
-
-    def _load_state(self) -> dict[str, dict[str, dict[str, object]]]:
-        try:
-            with self.file_path.open("r", encoding="utf-8") as fh:
-                payload = json.load(fh)
-        except (FileNotFoundError, json.JSONDecodeError):
-            payload = {"tasks": {}, "chapters": {}}
-        if not isinstance(payload, dict):
-            payload = {"tasks": {}, "chapters": {}}
-        payload.setdefault("tasks", {})
-        payload.setdefault("chapters", {})
-        return payload
-
-    def _write_state(self, payload: dict[str, dict[str, dict[str, object]]]) -> None:
-        with self.file_path.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-
-    def save_task(self, task: Task) -> None:
-        state = self._load_state()
-        state["tasks"][task.task_id] = task.to_dict()
-        self._write_state(state)
-
-    def save_chapter_task(self, chapter_task: ChapterTask) -> None:
-        state = self._load_state()
-        key = f"{chapter_task.task_id}:{chapter_task.chapter_id}"
-        state["chapters"][key] = chapter_task.to_dict()
-        self._write_state(state)
-
-    def get_task(self, task_id: str) -> Task | None:
-        state = self._load_state()
-        payload = state["tasks"].get(task_id)
-        if not payload:
-            return None
-        return Task.from_dict(payload)
-
-    def get_chapter_task(self, task_id: str, chapter_id: str) -> ChapterTask | None:
-        state = self._load_state()
-        payload = state["chapters"].get(f"{task_id}:{chapter_id}")
-        if not payload:
-            return None
-        return ChapterTask.from_dict(payload)
-
-    def list_tasks(self) -> list[Task]:
-        state = self._load_state()
-        return [Task.from_dict(task) for task in state["tasks"].values()]
-
-
-class ErrorClassification(str, Enum):
-    TRANSIENT = "TRANSIENT"
-    PERMANENT = "PERMANENT"
-
-
-class RateLimiter:
-    """A simple per-window limiter used to control request throughput."""
-
-    def __init__(self, max_requests: int = 10, per_seconds: float = 1.0) -> None:
-        self.max_requests = max_requests
-        self.per_seconds = per_seconds
-        self._window_start = time.monotonic()
-        self._requests = 0
-        self._lock = threading.Lock()
-
-    def acquire(self) -> bool:
-
-        with self._lock:
-            now = time.monotonic()
-            if now - self._window_start >= self.per_seconds:
-                self._window_start = now
-                self._requests = 0
-
-            if self._requests >= self.max_requests:
-                return False
-
-            self._requests += 1
-            return True
-
-    def retry_after_seconds(self) -> float:
-        with self._lock:
-            elapsed = time.monotonic() - self._window_start
-            remaining = max(0.0, self.per_seconds - elapsed)
-            if remaining <= 0:
-                return 0.0
-            return remaining
-
-
-class TranslationClient:
-    """Thin client boundary for upstream translation requests.
-
-    The real project still uses a richer HTTP client in the loader/translator layer,
-    but this minimal version keeps the refactor stage testable and keeps the
-    service layer responsible for retries and key selection.
-    """
-
-    def __init__(self, api_key: str | None = None, model: str | None = None) -> None:
-        self.api_key = api_key
-        self.model = model
-
-    def translate(
-        self,
-        text: str,
-        *,
-        api_key: str | None = None,
-        model: str | None = None,
-        task_id: str | None = None,
-        chapter_id: str | None = None,
-        **kwargs: object,
-    ) -> str:
-        _ = task_id, chapter_id, kwargs
-        if api_key is None:
-            api_key = self.api_key
-        if not text:
-            return text
-        if model is None:
-            model = self.model
-        if api_key is None:
-            raise RuntimeError("Translation API key is required")
-        return str(text)
-
-
-class TranslationService:
-    """Service layer that owns retry, throttling, and key selection."""
-
-    def __init__(
-        self,
-        client: TranslationClient,
-        key_pool: APIKeyPool,
-        retry_policy: RetryPolicy,
-        rate_limiter: RateLimiter,
-    ) -> None:
-        self.client = client
-        self.key_pool = key_pool
-        self.retry_policy = retry_policy
-        self.rate_limiter = rate_limiter
-        self.retry_attempts = 0
-
-    def translate(
-        self,
-        text: str,
-        *,
-        task_id: str | None = None,
-        chapter_id: str | None = None,
-        **kwargs: object,
-    ) -> str:
-        self.retry_attempts = 0
-
-        while True:
-            if not self.rate_limiter.acquire():
-                time.sleep(self.rate_limiter.retry_after_seconds())
-                continue
-
-            key = self.key_pool.acquire_key()
-
-            if key is None:
-                raise RuntimeError("No active API keys available for translation")
-
-            try:
-                self.retry_attempts += 1
-
-                return self.client.translate(
-                    text,
-                    api_key=key.api_key,
-                    task_id=task_id,
-                    chapter_id=chapter_id,
-                    **kwargs,
-                )
-
-            except Exception as exc:
-                error_message = str(exc)
-
-                self.key_pool.handle_error(
-                    key.key_id,
-                    error_message,
-                )
-
-                if self.retry_policy.should_retry(
-                    error_message,
-                    attempt=self.retry_attempts,
-                ):
-                    delay = self.retry_policy.next_delay(
-                        retry_count=self.retry_attempts - 1
-                    )
-                    time.sleep(delay)
-                    continue
-
-                raise
-
-
-class APIKeyStatus(str, Enum):
-    ACTIVE = "ACTIVE"
-    COOLDOWN = "COOLDOWN"
-    FAILED = "FAILED"
-    DISABLED = "DISABLED"
-
-
-@dataclass
-class APIKey:
-    key_id: str
-    api_key: str
-    status: APIKeyStatus = APIKeyStatus.ACTIVE
-    request_count: int = 0
-    failure_count: int = 0
-    last_used_at: datetime | None = None
-    cooldown_until: datetime | None = None
-    concurrency_limit: int = 1
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "key_id": self.key_id,
-            "api_key": self.api_key,
-            "status": self.status.value,
-            "request_count": self.request_count,
-            "failure_count": self.failure_count,
-            "last_used_at": self.last_used_at.isoformat()
-            if self.last_used_at
-            else None,
-            "cooldown_until": self.cooldown_until.isoformat()
-            if self.cooldown_until
-            else None,
-            "concurrency_limit": self.concurrency_limit,
-        }
-
-
-class APIKeyPool:
-    """Single-process key pool with cooldown and failure tracking."""
-
-    def __init__(self, configs: list[dict[str, str]] | None = None) -> None:
-        self._keys: dict[str, APIKey] = {}
-        self._lock = threading.Lock()
-        configs = configs or []
-        for config in configs:
-            key_id = config.get("key_id") or config.get("api_key")
-            if not key_id:
-                continue
-            self._keys[key_id] = APIKey(
-                key_id=key_id,
-                api_key=config.get("api_key", ""),
-                status=APIKeyStatus.ACTIVE,
+        created_at = payload.get("created_at")
+        if created_at:
+            chapter_task.created_at = datetime.fromisoformat(
+                str(created_at)
             )
 
-    def get_key(self, key_id: str) -> APIKey | None:
-        with self._lock:
-            return self._keys.get(key_id)
+        updated_at = payload.get("updated_at")
+        if updated_at:
+            chapter_task.updated_at = datetime.fromisoformat(
+                str(updated_at)
+            )
 
-    def acquire_key(self) -> APIKey | None:
-        with self._lock:
-            now = datetime.now(UTC)
-            for key in self._keys.values():
-                if key.status == APIKeyStatus.DISABLED:
-                    continue
-                if key.status == APIKeyStatus.FAILED:
-                    continue
-                if (
-                    key.status == APIKeyStatus.COOLDOWN
-                    and key.cooldown_until
-                    and key.cooldown_until > now
-                ):
-                    continue
-                if (
-                    key.status == APIKeyStatus.COOLDOWN
-                    and key.cooldown_until
-                    and key.cooldown_until <= now
-                ):
-                    key.status = APIKeyStatus.ACTIVE
-                key.request_count += 1
-                key.last_used_at = now
-                return key
-        return None
+        started_at = payload.get("started_at")
+        if started_at:
+            chapter_task.started_at = datetime.fromisoformat(
+                str(started_at)
+            )
 
-    def handle_error(self, key_id: str, error_message: str) -> None:
-        with self._lock:
-            key = self._keys.get(key_id)
-            if key is None:
-                return
-            key.failure_count += 1
-            if (
-                "429" in (error_message or "")
-                or "too many requests" in (error_message or "").lower()
-            ):
-                key.status = APIKeyStatus.COOLDOWN
-                key.cooldown_until = datetime.now(UTC) + timedelta(seconds=60)
-                return
-            if (
-                "401" in (error_message or "")
-                or "unauthorized" in (error_message or "").lower()
-            ):
-                key.status = APIKeyStatus.FAILED
-                return
-            key.status = APIKeyStatus.COOLDOWN
-            key.cooldown_until = datetime.now(UTC) + timedelta(seconds=15)
+        finished_at = payload.get("finished_at")
+        if finished_at:
+            chapter_task.finished_at = datetime.fromisoformat(
+                str(finished_at)
+            )
 
-    def list_keys(self) -> list[APIKey]:
-        with self._lock:
-            return list(self._keys.values())
+        return chapter_task
 
 
-class IdempotentResultStore:
-    """Chapter-scoped result storage with first-write-wins semantics.
-
-    This provides the minimal at-least-once + idempotent result storage rule for
-    the refactor: repeated writes for the same task/chapter pair are ignored after
-    the first successful persistence.
-    """
-
-    def __init__(self, file_path: str | Path):
-        self.file_path = Path(file_path)
-        self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        if not self.file_path.exists():
-            self._write_state({})
-
-    def _load_state(self) -> dict[str, dict[str, object]]:
-        try:
-            with self.file_path.open("r", encoding="utf-8") as fh:
-                payload = json.load(fh)
-        except (FileNotFoundError, json.JSONDecodeError):
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        return payload
-
-    def _write_state(self, payload: dict[str, dict[str, object]]) -> None:
-        with self.file_path.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-
-    def write_if_absent(
-        self, task_id: str, chapter_id: str, payload: dict[str, object]
-    ) -> bool:
-        key = f"{task_id}:{chapter_id}"
-        with self._lock:
-            state = self._load_state()
-            if key in state:
-                return False
-            state[key] = payload
-            self._write_state(state)
-            return True
-
-    def get_result(self, task_id: str, chapter_id: str) -> dict[str, object] | None:
-        state = self._load_state()
-        return state.get(f"{task_id}:{chapter_id}")
-
-
-from queue import Empty, Queue
-from typing import TypeVar
-
-T = TypeVar("T")
-
-
-class TaskQueue:
-    """
-    Thread-safe blocking FIFO queue.
-
-    Contract:
-
-        enqueue()
-            ↓
-        dequeue()
-            ↓
-        task_done()
-
-    Every real task returned by dequeue() must eventually
-    have exactly one task_done() call.
-    """
-
-    _WAKE_SENTINEL = object()
-
-    def __init__(self) -> None:
-        self._queue: Queue[Task | object] = Queue()
-
-    def enqueue(
-        self,
-        task: Task,
-    ) -> None:
-        self._queue.put(task)
-
-    def dequeue(
-        self,
-        timeout: float = 0.5,
-    ) -> Task | None:
-        try:
-            item = self._queue.get(timeout=timeout)
-        except Empty:
-            return None
-
-        if item is self._WAKE_SENTINEL:
-            self._queue.task_done()
-            return None
-
-        return cast(Task, item)
-
-    def wake_workers(
-        self,
-        count: int = 1,
-    ) -> None:
-        for _ in range(max(0, int(count))):
-            self._queue.put(self._WAKE_SENTINEL)
-
-    def task_done(self) -> None:
-        self._queue.task_done()
-
-    def join(
-        self,
-        timeout: float | None = None,
-    ) -> bool:
-        if timeout is None:
-            self._queue.join()
-            return True
-
-        deadline = time.monotonic() + max(0.0, timeout)
-
-        while self._queue.unfinished_tasks > 0:
-            remaining = deadline - time.monotonic()
-
-            if remaining <= 0:
-                return False
-
-            time.sleep(min(0.05, remaining))
-
-        return True
-
-    def size(self) -> int:
-        return self._queue.qsize()
-
-    def is_empty(self) -> bool:
-        return self._queue.empty()
+# ============================================================================
+# Execution result
+# ============================================================================
 
 
 class TaskExecutionStatus(str, Enum):
@@ -736,23 +490,27 @@ class TaskExecutionStatus(str, Enum):
 
 @dataclass(frozen=True)
 class TaskExecutionResult:
+    """
+    Result returned by WorkerPool.handler.
+
+    The handler does NOT perform retry.
+
+    WorkerPool decides whether RETRY is actually allowed according to the
+    single RetryPolicy configured for the WorkerPool.
+    """
+
     status: TaskExecutionStatus
     error: str | None = None
+    result_path: str | None = None
 
     @classmethod
     def success_result(
         cls,
-    ) -> TaskExecutionResult:
-        return cls(status=TaskExecutionStatus.SUCCESS)
-
-    @classmethod
-    def failure_result(
-        cls,
-        error: str,
+        result_path: str | None = None,
     ) -> TaskExecutionResult:
         return cls(
-            status=TaskExecutionStatus.FAILURE,
-            error=error,
+            status=TaskExecutionStatus.SUCCESS,
+            result_path=result_path,
         )
 
     @classmethod
@@ -765,78 +523,305 @@ class TaskExecutionResult:
             error=error,
         )
 
+    @classmethod
+    def failure_result(
+        cls,
+        error: str,
+    ) -> TaskExecutionResult:
+        return cls(
+            status=TaskExecutionStatus.FAILURE,
+            error=error,
+        )
+
+
+# ============================================================================
+# Handler contract
+# ============================================================================
+
 
 TaskHandler = Callable[
-    [Task, "WorkerPool"],
+    [ChapterTask, "WorkerPool", str],
     TaskExecutionResult,
 ]
 
 
+# ============================================================================
+# TaskQueue
+# ============================================================================
 
+
+class TaskQueue:
+    """
+    Queue exclusively for ChapterTask.
+
+    Contract:
+
+        enqueue(ChapterTask)
+            ↓
+        dequeue()
+            ↓
+        handler()
+            ↓
+        task_done()
+
+    Retry:
+
+        current item
+            ↓
+        task_done()
+            ↓
+        requeue ChapterTask
+
+    Therefore every dequeue() has exactly one corresponding task_done().
+    """
+
+    _WAKE_SENTINEL = object()
+
+    def __init__(self) -> None:
+        from queue import Queue
+
+        self._queue: Queue[ChapterTask | object] = Queue()
+
+        self._lock = threading.Lock()
+        self._accepting = True
+
+    def enqueue(
+        self,
+        chapter_task: ChapterTask,
+    ) -> None:
+        if not isinstance(chapter_task, ChapterTask):
+            raise TypeError(
+                "TaskQueue accepts ChapterTask only"
+            )
+
+        with self._lock:
+            if not self._accepting:
+                raise RuntimeError(
+                    "TaskQueue is shut down and no longer accepts tasks"
+                )
+
+            self._queue.put(chapter_task)
+
+    def requeue(
+        self,
+        chapter_task: ChapterTask,
+    ) -> None:
+        """
+        Internal retry/recovery scheduling.
+
+        Requeue is intentionally separate from enqueue so callers can make
+        the distinction between new work and retry work explicit.
+        """
+
+        if not isinstance(chapter_task, ChapterTask):
+            raise TypeError(
+                "TaskQueue accepts ChapterTask only"
+            )
+
+        with self._lock:
+            self._queue.put(chapter_task)
+
+    def dequeue(
+        self,
+        timeout: float = 0.5,
+    ) -> ChapterTask | None:
+        try:
+            item = self._queue.get(timeout=timeout)
+        except Exception as exc:
+            from queue import Empty
+
+            if isinstance(exc, Empty):
+                return None
+            raise
+
+        if item is self._WAKE_SENTINEL:
+            self._queue.task_done()
+            return None
+
+        if not isinstance(item, ChapterTask):
+            self._queue.task_done()
+            raise TypeError(
+                "TaskQueue contains a non-ChapterTask item"
+            )
+
+        return item
+
+    def task_done(self) -> None:
+        self._queue.task_done()
+
+    def wake_workers(
+        self,
+        count: int,
+    ) -> None:
+        for _ in range(max(0, int(count))):
+            self._queue.put(
+                self._WAKE_SENTINEL
+            )
+
+    def shutdown(self) -> None:
+        """
+        Stop accepting new tasks.
+
+        This method does NOT modify database state.
+        """
+        with self._lock:
+            self._accepting = False
+
+    def is_shutdown(self) -> bool:
+        with self._lock:
+            return not self._accepting
+
+    def join(
+        self,
+        timeout: float | None = None,
+    ) -> bool:
+        if timeout is None:
+            self._queue.join()
+            return True
+
+        deadline = (
+            time.monotonic()
+            + max(0.0, timeout)
+        )
+
+        while self._queue.unfinished_tasks > 0:
+            remaining = (
+                deadline - time.monotonic()
+            )
+
+            if remaining <= 0:
+                return False
+
+            time.sleep(
+                min(0.05, remaining)
+            )
+
+        return True
+
+    def size(self) -> int:
+        return self._queue.qsize()
+
+    def is_empty(self) -> bool:
+        return self._queue.empty()
+
+
+# ============================================================================
+# WorkerPool
+# ============================================================================
 
 
 class WorkerPool:
     """
-    Fixed-size worker pool.
+    Runtime execution engine.
 
-    Responsibilities:
-        - start workers
-        - assign stable worker_id
-        - consume tasks
-        - invoke handler
-        - requeue retryable tasks
-        - guarantee task_done()
-        - isolate worker exceptions
-        - graceful shutdown
+    ONLY ChapterTask enters this pool.
 
-    It does NOT own:
-        - SQLite
-        - retry policy
-        - translation API
-        - API key pool
-        - rate limiter
+    Contract:
+
+        ChapterTask
+            ↓
+        TaskQueue
+            ↓
+        WorkerPool
+            ↓
+        handler(
+            chapter_task,
+            worker_pool,
+            worker_id,
+        )
+            ↓
+        TaskExecutionResult
+
+    RetryPolicy belongs here.
+
+    TranslationService does NOT retry.
+    TaskEngine does NOT maintain a second retry policy.
     """
 
     def __init__(
         self,
         *,
         queue: TaskQueue,
-        handler,
+        handler: TaskHandler,
         worker_count: int = 4,
-    ):
+        retry_policy: RetryPolicy | None = None,
+        on_task_started: Callable[
+            [ChapterTask, str],
+            None,
+        ]
+        | None = None,
+        on_task_retry: Callable[
+            [ChapterTask, str, str],
+            None,
+        ]
+        | None = None,
+        on_task_success: Callable[
+            [ChapterTask, str],
+            None,
+        ]
+        | None = None,
+        on_task_failed: Callable[
+            [ChapterTask, str, str],
+            None,
+        ]
+        | None = None,
+    ) -> None:
         if worker_count <= 0:
-            raise ValueError("worker_count must be > 0")
+            raise ValueError(
+                "worker_count must be > 0"
+            )
 
         self.queue = queue
         self.handler = handler
-        self.worker_count = worker_count
+        self.worker_count = int(worker_count)
 
-        self._workers: list[threading.Thread] = []
+        self.retry_policy = (
+            retry_policy
+            if retry_policy is not None
+            else RetryPolicy()
+        )
 
-        self._stop_event = threading.Event()
+        self.on_task_started = (
+            on_task_started
+        )
+        self.on_task_retry = (
+            on_task_retry
+        )
+        self.on_task_success = (
+            on_task_success
+        )
+        self.on_task_failed = (
+            on_task_failed
+        )
+
+        self._workers: list[
+            threading.Thread
+        ] = []
+
+        self._stop_event = (
+            threading.Event()
+        )
 
         self._started = False
 
-    # ========================================================
+    # ------------------------------------------------------------------
     # Lifecycle
-    # ========================================================
+    # ------------------------------------------------------------------
 
     def start(self) -> None:
-        """
-        Start all worker threads.
-
-        Every worker receives a stable worker_id.
-        """
-
         if self._started:
             return
 
-        self._started = True
         self._stop_event.clear()
+        self._started = True
         self._workers = []
 
-        for index in range(self.worker_count):
-            worker_id = f"worker-{index}"
+        for index in range(
+            self.worker_count
+        ):
+            worker_id = (
+                f"worker-{index}"
+            )
 
             worker = threading.Thread(
                 target=self.worker_loop,
@@ -855,10 +840,12 @@ class WorkerPool:
         timeout: float | None = None,
     ) -> None:
         """
-        Gracefully stop workers.
+        Stop workers.
 
-        Existing tasks are allowed to finish unless the
-        process itself is terminated.
+        No database status is changed here.
+
+        The current ChapterTask is allowed to finish if its handler is already
+        running. Workers do not take another queued task after stop is set.
         """
 
         if not self._started:
@@ -866,26 +853,37 @@ class WorkerPool:
 
         self._stop_event.set()
 
-        # Wake blocked dequeue() calls.
-        self.queue.wake_workers(len(self._workers))
+        self.queue.shutdown()
+
+        self.queue.wake_workers(
+            len(self._workers)
+        )
 
         if wait:
             deadline = None
 
             if timeout is not None:
-                deadline = time.monotonic() + max(0.0, timeout)
+                deadline = (
+                    time.monotonic()
+                    + max(0.0, timeout)
+                )
 
             for worker in self._workers:
                 if deadline is None:
                     worker.join()
                     continue
 
-                remaining = deadline - time.monotonic()
+                remaining = (
+                    deadline
+                    - time.monotonic()
+                )
 
                 if remaining <= 0:
                     break
 
-                worker.join(timeout=remaining)
+                worker.join(
+                    timeout=remaining
+                )
 
         self._workers.clear()
         self._started = False
@@ -893,213 +891,387 @@ class WorkerPool:
     def is_running(self) -> bool:
         return self._started
 
-    # ========================================================
+    # ------------------------------------------------------------------
     # Worker loop
-    # ========================================================
+    # ------------------------------------------------------------------
 
     def worker_loop(
         self,
         worker_id: str,
     ) -> None:
-        """
-        Main worker loop.
+        while True:
+            if self._stop_event.is_set():
+                return
 
-        worker_id is explicitly propagated to the handler.
-        """
+            chapter_task = (
+                self.queue.dequeue()
+            )
 
-        while not self._stop_event.is_set():
-            task = self.queue.dequeue()
-
-            if task is None:
+            if chapter_task is None:
                 continue
 
             try:
-                result = self._invoke_handler(
-                    task,
+                self._notify_task_started(
+                    chapter_task,
                     worker_id,
                 )
 
+                result = self.handler(
+                    chapter_task,
+                    self,
+                    worker_id,
+                )
+
+                if not isinstance(
+                    result,
+                    TaskExecutionResult,
+                ):
+                    raise TypeError(
+                        "Task handler must return "
+                        "TaskExecutionResult"
+                    )
+
                 self._handle_result(
-                    task,
+                    chapter_task,
                     result,
                     worker_id,
                 )
 
             except Exception as exc:
-                self._handle_worker_exception(
-                    task,
+                self._handle_unexpected_exception(
+                    chapter_task,
                     exc,
                     worker_id,
                 )
 
             finally:
-                # Exactly one task_done() for every
-                # real queue item dequeued.
                 self.queue.task_done()
 
-    # ========================================================
-    # Handler compatibility
-    # ========================================================
-
-    def _invoke_handler(
-        self,
-        task: Task,
-        worker_id: str,
-    ) -> Any:
-        """
-        Invoke both old-style and new-style handlers.
-
-        New:
-            handler(task, pool, worker_id)
-
-        Old:
-            handler(task, pool)
-
-        This compatibility layer allows the P3 refactor
-        to be introduced incrementally.
-        """
-
-        try:
-            return self.handler(
-                task,
-                self,
-                worker_id,
-            )
-
-        except TypeError as exc:
-            # Only fall back for argument-signature
-            # compatibility.
-
-            message = str(exc)
-
-            if (
-                "positional argument" not in message
-                and "positional arguments" not in message
-                and "required positional argument" not in message
-            ):
-                raise
-
-            return self.handler(
-                task,
-                self,
-            )
-
-    # ========================================================
-    # Result
-    # ========================================================
+    # ------------------------------------------------------------------
+    # Result handling
+    # ------------------------------------------------------------------
 
     def _handle_result(
         self,
-        task: Task,
+        chapter_task: ChapterTask,
         result: TaskExecutionResult,
         worker_id: str,
     ) -> None:
-
-        if not isinstance(
-            result,
-            TaskExecutionResult,
+        if result.status == (
+            TaskExecutionStatus.SUCCESS
         ):
-            raise TypeError("Task handler must return TaskExecutionResult")
+            chapter_task.mark_success(
+                result.result_path
+            )
 
-        if result.status == TaskExecutionStatus.RETRY:
-            self.queue.enqueue(task)
+            self._notify_task_success(
+                chapter_task,
+                worker_id,
+            )
+            return
 
-    # ========================================================
-    # Worker exception
-    # ========================================================
+        if result.status == (
+            TaskExecutionStatus.FAILURE
+        ):
+            error = (
+                result.error
+                or "Chapter task failed"
+            )
 
-    def _handle_worker_exception(
+            chapter_task.mark_failed(
+                error
+            )
+
+            self._notify_task_failed(
+                chapter_task,
+                error,
+                worker_id,
+            )
+            return
+
+        if result.status == (
+            TaskExecutionStatus.RETRY
+        ):
+            error = (
+                result.error
+                or "Chapter task requested retry"
+            )
+
+            self._handle_retry(
+                chapter_task,
+                error,
+                worker_id,
+            )
+            return
+
+        raise ValueError(
+            f"Unknown TaskExecutionStatus: "
+            f"{result.status}"
+        )
+
+    def _handle_retry(
         self,
-        task: Task,
+        chapter_task: ChapterTask,
+        error: str,
+        worker_id: str,
+    ) -> None:
+        attempt = (
+            chapter_task.retry_count + 1
+        )
+
+        if self._should_retry(
+            error=error,
+            attempt=attempt,
+        ):
+            delay = self._retry_delay(
+                retry_count=chapter_task.retry_count
+            )
+
+            chapter_task.mark_retrying(
+                error
+            )
+
+            self._notify_task_retry(
+                chapter_task,
+                error,
+                worker_id,
+            )
+
+            if delay > 0:
+                time.sleep(delay)
+
+            if self._stop_event.is_set():
+                return
+
+            self.queue.requeue(
+                chapter_task
+            )
+            return
+
+        chapter_task.mark_failed(
+            error
+        )
+
+        self._notify_task_failed(
+            chapter_task,
+            error,
+            worker_id,
+        )
+
+    def _should_retry(
+        self,
+        *,
+        error: str,
+        attempt: int,
+    ) -> bool:
+        return bool(
+            self.retry_policy.should_retry(
+                error,
+                attempt=attempt,
+            )
+        )
+
+    def _retry_delay(
+        self,
+        *,
+        retry_count: int,
+    ) -> float:
+        return max(
+            0.0,
+            float(
+                self.retry_policy.next_delay(
+                    retry_count=retry_count
+                )
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Unexpected exceptions
+    # ------------------------------------------------------------------
+
+    def _handle_unexpected_exception(
+        self,
+        chapter_task: ChapterTask,
         exc: Exception,
         worker_id: str,
     ) -> None:
         """
-        Worker-level exception isolation.
+        Unexpected handler exceptions are NOT automatically retried.
 
-        A handler exception must not kill the worker thread.
+        Retryable execution failures should be represented by the handler as:
 
-        Retry policy remains outside WorkerPool.
+            TaskExecutionResult.retry_result(...)
+
+        This keeps the retry boundary explicit and prevents WorkerPool from
+        guessing whether an arbitrary Python exception is transient.
         """
 
-        # Keep this deliberately defensive.
+        error = str(exc)
 
         try:
-            if hasattr(task, "error"):
-                task.error = str(exc)
+            chapter_task.mark_failed(
+                error
+            )
+        except ValueError:
+            chapter_task.error = error
+
+        self._notify_task_failed(
+            chapter_task,
+            error,
+            worker_id,
+        )
+
+    # ------------------------------------------------------------------
+    # Callbacks
+    # ------------------------------------------------------------------
+
+    def _notify_task_started(
+        self,
+        chapter_task: ChapterTask,
+        worker_id: str,
+    ) -> None:
+        if self.on_task_started is None:
+            return
+
+        try:
+            self.on_task_started(
+                chapter_task,
+                worker_id,
+            )
+        except Exception:
+            pass
+
+    def _notify_task_retry(
+        self,
+        chapter_task: ChapterTask,
+        error: str,
+        worker_id: str,
+    ) -> None:
+        if self.on_task_retry is None:
+            return
+
+        try:
+            self.on_task_retry(
+                chapter_task,
+                error,
+                worker_id,
+            )
+        except Exception:
+            pass
+
+    def _notify_task_success(
+        self,
+        chapter_task: ChapterTask,
+        worker_id: str,
+    ) -> None:
+        if self.on_task_success is None:
+            return
+
+        try:
+            self.on_task_success(
+                chapter_task,
+                worker_id,
+            )
+        except Exception:
+            pass
+
+    def _notify_task_failed(
+        self,
+        chapter_task: ChapterTask,
+        error: str,
+        worker_id: str,
+    ) -> None:
+        if self.on_task_failed is None:
+            return
+
+        try:
+            self.on_task_failed(
+                chapter_task,
+                error,
+                worker_id,
+            )
         except Exception:
             pass
 
 
-class StructuredLogger:
-    """Minimal structured logger for task lifecycle observability."""
-
-    def __init__(self) -> None:
-        self.records: list[dict[str, object]] = []
-        self._lock = threading.Lock()
-
-    def log(
-        self,
-        *,
-        level: str,
-        event: str,
-        task_id: str | None = None,
-        chapter_id: str | None = None,
-        worker_id: str | None = None,
-        key_id: str | None = None,
-        attempt: int | None = None,
-        duration: float | None = None,
-        error: str | None = None,
-        **extra: object,
-    ) -> dict[str, object]:
-        record = {
-            "timestamp": datetime.now(UTC).isoformat(),
-            "level": level,
-            "task_id": task_id,
-            "chapter_id": chapter_id,
-            "worker_id": worker_id,
-            "key_id": key_id,
-            "event": event,
-            "attempt": attempt,
-            "duration": duration,
-            "error": error,
-            **extra,
-        }
-        with self._lock:
-            self.records.append(record)
-        return record
+# ============================================================================
+# TaskEngine
+# ============================================================================
 
 
 class TaskEngine:
-    """Minimal engine that coordinates graceful shutdown and structured logs."""
+    """
+    Application-level lifecycle coordinator.
+
+    TaskEngine does NOT execute Task.
+
+    TaskEngine creates and owns WorkerPool.
+    WorkerPool executes ChapterTask.
+
+    There is exactly one execution handler contract:
+
+        handler(
+            chapter_task,
+            worker_pool,
+            worker_id,
+        ) -> TaskExecutionResult
+    """
 
     def __init__(
         self,
         queue: TaskQueue,
+        *,
+        handler: TaskHandler,
         logger: StructuredLogger | None = None,
         worker_count: int = 1,
-        task_handler: Callable[..., TaskExecutionResult] | None = None,
-        max_retries: int = 3,
         retry_policy: RetryPolicy | None = None,
         stop_event_timeout_seconds: float = 5.0,
-    ):
+    ) -> None:
         self.queue = queue
-        self.logger = logger or StructuredLogger()
-        self.worker_count = max(1, int(worker_count))
-        self.task_handler = task_handler
-        self.max_retries = max(0, int(max_retries))
-        self.retry_policy = retry_policy or RetryPolicy(max_retries=self.max_retries)
+        self.handler = handler
+        self.logger = (
+            logger
+            or StructuredLogger()
+        )
+
+        self.worker_count = max(
+            1,
+            int(worker_count),
+        )
+
+        self.retry_policy = (
+            retry_policy
+            if retry_policy is not None
+            else RetryPolicy()
+        )
 
         self.stop_event_timeout_seconds = max(
             0.0,
-            float(stop_event_timeout_seconds),
+            float(
+                stop_event_timeout_seconds
+            ),
         )
 
-        self._worker_pool: WorkerPool | None = None
+        self._worker_pool: (
+            WorkerPool | None
+        ) = None
+
         self._started = False
         self._stopped = False
-        self._stop_event = threading.Event()
-        self._signal_handlers: list[tuple[int, object]] = []
+
+        self._stop_event = (
+            threading.Event()
+        )
+
+        self._signal_handlers: list[
+            tuple[int, object]
+        ] = []
+
+    @property
+    def worker_pool(
+        self,
+    ) -> WorkerPool | None:
+        return self._worker_pool
 
     @property
     def is_stopped(self) -> bool:
@@ -1111,30 +1283,72 @@ class TaskEngine:
 
         self._stopped = False
         self._stop_event.clear()
+
         self._worker_pool = WorkerPool(
             queue=self.queue,
+            handler=self.handler,
             worker_count=self.worker_count,
-            task_handler=self.task_handler,
-            max_retries=self.max_retries,
-            logger=self.logger,
             retry_policy=self.retry_policy,
+            on_task_started=(
+                self._on_task_started
+            ),
+            on_task_retry=(
+                self._on_task_retry
+            ),
+            on_task_success=(
+                self._on_task_success
+            ),
+            on_task_failed=(
+                self._on_task_failed
+            ),
         )
+
         self._worker_pool.start()
+
         self._started = True
-        self.logger.log(level="INFO", event="engine_started", worker_id="engine")
+
+        self.logger.log(
+            level="INFO",
+            event="engine_started",
+            worker_id="engine",
+        )
+
         self._register_signal_handlers()
+
         return True
+
+    def submit(
+        self,
+        chapter_task: ChapterTask,
+    ) -> None:
+        """
+        Submit a ChapterTask.
+
+        Parent Task is deliberately rejected by TaskQueue.
+        """
+        self.queue.enqueue(
+            chapter_task
+        )
 
     def request_shutdown(self) -> bool:
         self._stop_event.set()
-        self.logger.log(level="INFO", event="shutdown_requested", worker_id="engine")
+
+        self.logger.log(
+            level="INFO",
+            event="shutdown_requested",
+            worker_id="engine",
+        )
+
         return True
 
     def shutdown(
         self,
+        *,
         wait: bool = True,
         cancel_pending: bool = False,
     ) -> bool:
+        _ = cancel_pending
+
         if not self._started:
             return True
 
@@ -1143,7 +1357,11 @@ class TaskEngine:
         if self._worker_pool is not None:
             self._worker_pool.shutdown(
                 wait=wait,
-                cancel_pending=cancel_pending,
+                timeout=(
+                    self.stop_event_timeout_seconds
+                    if wait
+                    else None
+                ),
             )
 
         self._stopped = True
@@ -1159,45 +1377,252 @@ class TaskEngine:
 
         return True
 
+    # ------------------------------------------------------------------
+    # Lifecycle callbacks
+    # ------------------------------------------------------------------
+
+    def _on_task_started(
+        self,
+        chapter_task: ChapterTask,
+        worker_id: str,
+    ) -> None:
+        self.logger.log(
+            level="INFO",
+            event="chapter_task_started",
+            task_id=chapter_task.task_id,
+            chapter_id=chapter_task.chapter_id,
+            worker_id=worker_id,
+            attempt=(
+                chapter_task.retry_count + 1
+            ),
+        )
+
+    def _on_task_retry(
+        self,
+        chapter_task: ChapterTask,
+        error: str,
+        worker_id: str,
+    ) -> None:
+        self.logger.log(
+            level="WARNING",
+            event="chapter_task_retry",
+            task_id=chapter_task.task_id,
+            chapter_id=chapter_task.chapter_id,
+            worker_id=worker_id,
+            attempt=chapter_task.retry_count,
+            error=error,
+        )
+
+    def _on_task_success(
+        self,
+        chapter_task: ChapterTask,
+        worker_id: str,
+    ) -> None:
+        self.logger.log(
+            level="INFO",
+            event="chapter_task_success",
+            task_id=chapter_task.task_id,
+            chapter_id=chapter_task.chapter_id,
+            worker_id=worker_id,
+            attempt=(
+                chapter_task.retry_count + 1
+            ),
+        )
+
+    def _on_task_failed(
+        self,
+        chapter_task: ChapterTask,
+        error: str,
+        worker_id: str,
+    ) -> None:
+        self.logger.log(
+            level="ERROR",
+            event="chapter_task_failed",
+            task_id=chapter_task.task_id,
+            chapter_id=chapter_task.chapter_id,
+            worker_id=worker_id,
+            attempt=(
+                chapter_task.retry_count + 1
+            ),
+            error=error,
+        )
+
+    # ------------------------------------------------------------------
+    # Signals
+    # ------------------------------------------------------------------
+
     def _register_signal_handlers(self) -> None:
-        for sig in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None)):
+        for sig in (
+            getattr(signal, "SIGINT", None),
+            getattr(signal, "SIGTERM", None),
+        ):
             if sig is None:
                 continue
+
             try:
-                previous = signal.getsignal(sig)
-            except (AttributeError, ValueError):
+                previous = signal.getsignal(
+                    sig
+                )
+            except (
+                AttributeError,
+                ValueError,
+            ):
                 continue
-            if previous is not None:
-                self._signal_handlers.append((sig, previous))
-            signal.signal(sig, self._handle_signal)
+
+            self._signal_handlers.append(
+                (sig, previous)
+            )
+
+            try:
+                signal.signal(
+                    sig,
+                    self._handle_signal,
+                )
+            except (
+                AttributeError,
+                ValueError,
+            ):
+                continue
 
     def _restore_signal_handlers(self) -> None:
-        for sig, handler in self._signal_handlers:
+        for sig, handler in (
+            self._signal_handlers
+        ):
             try:
-                signal.signal(sig, handler)
-            except (AttributeError, ValueError):
+                signal.signal(
+                    sig,
+                    handler,
+                )
+            except (
+                AttributeError,
+                ValueError,
+            ):
                 continue
+
         self._signal_handlers.clear()
 
-    def _handle_signal(self, signum: int, frame: object) -> None:
+    def _handle_signal(
+        self,
+        signum: int,
+        frame: object,
+    ) -> None:
         _ = signum, frame
         self.request_shutdown()
 
 
-class TaskProgressTracker:
-    """Simple chapter-level progress accounting used to summarize work and failures."""
+# ============================================================================
+# Observability
+# ============================================================================
 
-    def __init__(self, total_chapters: int = 0) -> None:
-        self.total_chapters = max(0, int(total_chapters))
-        self.completed_chapters = 0
-        self.failed_chapters = 0
-        self._lock = threading.Lock()
 
-    def record_success(self, chapter_id: str | None = None) -> dict[str, object]:
-        _ = chapter_id
+class StructuredLogger:
+    """Minimal thread-safe structured logger."""
+
+    def __init__(self) -> None:
+        self.records: list[
+            dict[str, object]
+        ] = []
+
+        self._lock = (
+            threading.Lock()
+        )
+
+    def log(
+        self,
+        *,
+        level: str,
+        event: str,
+        task_id: str | None = None,
+        chapter_id: str | None = None,
+        worker_id: str | None = None,
+        key_id: str | None = None,
+        attempt: int | None = None,
+        duration: float | None = None,
+        error: str | None = None,
+        **extra: object,
+    ) -> dict[str, object]:
+        record: dict[str, object] = {
+            "timestamp": datetime.now(
+                UTC
+            ).isoformat(),
+            "level": level,
+            "event": event,
+            "task_id": task_id,
+            "chapter_id": chapter_id,
+            "worker_id": worker_id,
+            "key_id": key_id,
+            "attempt": attempt,
+            "duration": duration,
+            "error": error,
+            **extra,
+        }
 
         with self._lock:
+            self.records.append(
+                record
+            )
+
+        return record
+
+
+# ============================================================================
+# Progress model
+# ============================================================================
+
+
+class TaskProgressTracker:
+    """
+    In-memory progress helper.
+
+    This is NOT the source of truth for Parent Task status.
+
+    The authoritative Parent Task status must eventually come from:
+
+        ChapterRepository
+            ↓
+        TaskRepository.refresh_task_progress()
+            ↓
+        Task
+    """
+
+    def __init__(
+        self,
+        total_chapters: int = 0,
+    ) -> None:
+        self.total_chapters = max(
+            0,
+            int(total_chapters),
+        )
+
+        self.completed_chapters = 0
+        self.failed_chapters = 0
+
+        self._completed_ids: set[str] = set()
+        self._failed_ids: set[str] = set()
+
+        self._lock = (
+            threading.Lock()
+        )
+
+    def record_success(
+        self,
+        chapter_id: str | None = None,
+    ) -> dict[str, object]:
+        with self._lock:
+            if (
+                chapter_id is not None
+                and chapter_id
+                in self._completed_ids
+            ):
+                return self._snapshot_unlocked()
+
+            if chapter_id is not None:
+                self._completed_ids.add(
+                    chapter_id
+                )
+
             self.completed_chapters += 1
+
             return self._snapshot_unlocked()
 
     def record_failure(
@@ -1205,182 +1630,136 @@ class TaskProgressTracker:
         chapter_id: str | None = None,
         error: str | None = None,
     ) -> dict[str, object]:
-        _ = chapter_id, error
+        _ = error
 
         with self._lock:
+            if (
+                chapter_id is not None
+                and chapter_id
+                in self._failed_ids
+            ):
+                return self._snapshot_unlocked()
+
+            if chapter_id is not None:
+                self._failed_ids.add(
+                    chapter_id
+                )
+
             self.failed_chapters += 1
+
             return self._snapshot_unlocked()
 
-    def snapshot(self) -> dict[str, object]:
+    def snapshot(
+        self,
+    ) -> dict[str, object]:
         with self._lock:
             return self._snapshot_unlocked()
 
-    def _snapshot_unlocked(self) -> dict[str, object]:
-        completed = self.completed_chapters
+    def _snapshot_unlocked(
+        self,
+    ) -> dict[str, object]:
         total = self.total_chapters
-        progress = 0.0 if total == 0 else completed / total
+
+        progress = (
+            0.0
+            if total <= 0
+            else min(
+                1.0,
+                self.completed_chapters
+                / total,
+            )
+        )
 
         return {
             "total_chapters": total,
-            "completed_chapters": completed,
-            "failed_chapters": self.failed_chapters,
+            "completed_chapters": (
+                self.completed_chapters
+            ),
+            "failed_chapters": (
+                self.failed_chapters
+            ),
             "progress": progress,
         }
 
 
-class TaskOutputStore:
-    """Separate output persistence layer for chapter payloads.
-
-    This intentionally decouples JSON output from task-state storage so the task
-    ledger and result payloads can evolve independently.
-    """
-
-    def __init__(self, file_path: str | Path):
-        self.file_path = Path(file_path)
-        self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        if not self.file_path.exists():
-            self._write_state({})
-
-    def _load_state(self) -> dict[str, dict[str, object]]:
-        try:
-            with self.file_path.open("r", encoding="utf-8") as fh:
-                payload = json.load(fh)
-        except (FileNotFoundError, json.JSONDecodeError):
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        return payload
-
-    def _write_state(self, payload: dict[str, dict[str, object]]) -> None:
-        with self.file_path.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-
-    def save_output(
-        self, task_id: str, chapter_id: str, payload: dict[str, object]
-    ) -> dict[str, object]:
-        key = f"{task_id}:{chapter_id}"
-        with self._lock:
-            state = self._load_state()
-            state[key] = payload
-            self._write_state(state)
-            return payload
-
-    def get_output(self, task_id: str, chapter_id: str) -> dict[str, object] | None:
-        state = self._load_state()
-        return state.get(f"{task_id}:{chapter_id}")
+# ============================================================================
+# Error classification
+# ============================================================================
 
 
-class TaskRecoveryService:
-    """Recover restartable tasks from persisted state.
+class ErrorClassification(str, Enum):
+    TRANSIENT = "TRANSIENT"
+    PERMANENT = "PERMANENT"
 
-    Rules for this stage:
-    - PENDING tasks are requeued.
-    - RETRYING tasks are requeued.
-    - RUNNING tasks are treated as stale only after a timeout.
-    - stale RUNNING tasks are requeued and marked RETRYING.
-    """
 
-    def __init__(
-        self,
-        repo: JsonTaskRepository,
-        queue: TaskQueue,
-        stale_running_timeout_seconds: int = 300,
-    ) -> None:
-        self.repo = repo
-        self.queue = queue
-        self.stale_running_timeout_seconds = stale_running_timeout_seconds
 
-    def recover_pending_tasks(self) -> list[str]:
-        recovered: list[str] = []
-        for task in self.repo.list_tasks():
-            if task.status == TaskStatus.PENDING:
-                self.repo.save_task(task)
-                self.queue.enqueue(task)
-                recovered.append(task.task_id)
-                continue
-
-            if task.status == TaskStatus.RETRYING:
-                self.repo.save_task(task)
-                self.queue.enqueue(task)
-                recovered.append(task.task_id)
-                continue
-
-            if task.status == TaskStatus.RUNNING:
-                if task.started_at is None:
-                    task.transition_to(TaskStatus.RETRYING)
-                    self.repo.save_task(task)
-                    self.queue.enqueue(task)
-                    recovered.append(task.task_id)
-                    continue
-
-                cutoff = datetime.now(UTC) - timedelta(
-                    seconds=self.stale_running_timeout_seconds
-                )
-
-                if task.started_at < cutoff:
-                    task.transition_to(TaskStatus.RETRYING)
-                    self.repo.save_task(task)
-                    self.queue.enqueue(task)
-                    recovered.append(task.task_id)
-
-        return recovered
 
 
 __all__ = [
-    "APIKey",
-    "APIKeyPool",
-    "APIKeyStatus",
     "ChapterTask",
+    "ChapterTaskStateMachine",
     "ChapterTaskStatus",
     "ErrorClassification",
-    "IdempotentResultStore",
-    "JsonTaskRepository",
-    "RateLimiter",
     "RetryPolicy",
     "StructuredLogger",
     "Task",
     "TaskEngine",
-    "TaskOutputStore",
+    "TaskExecutionResult",
+    "TaskExecutionStatus",
+    "TaskHandler",
     "TaskProgressTracker",
     "TaskQueue",
-    "TaskRecoveryService",
     "TaskStateMachine",
     "TaskStatus",
-    "TranslationClient",
-    "TranslationService",
     "WorkerPool",
 ]
 
 
-class ExistingTranslatorClient(TranslationClient):
-    def __init__(self, translator: Any):
-        super().__init__()
-        self.translator = translator
+class APIKeyStatus(str, Enum):
+    """
+    Runtime state of an API key.
+    """
 
-    def translate(
-        self,
-        text: str,
-        *,
-        api_key: str | None = None,
-        model: str | None = None,
-        task_id: str | None = None,
-        chapter_id: str | None = None,
-        **kwargs: object,
-    ) -> str:
-        _ = api_key, model, task_id, chapter_id, kwargs
+    ACTIVE = "ACTIVE"
 
-        result = self.translator.translate(text)
+    COOLDOWN = "COOLDOWN"
 
-        if isinstance(result, bytes):
-            result = result.decode("utf-8", errors="replace")
+    FAILED = "FAILED"
 
-        if result is None:
-            raise RuntimeError("Translator returned None")
+    DISABLED = "DISABLED"
 
-        result = str(result)
 
-        if not result.strip():
-            raise RuntimeError("Translator returned empty text")
+@dataclass
+class APIKey:
+    """
+    Runtime API key state.
 
-        return result
+    This object represents one configured external
+    translation API key.
+
+    It does not perform API requests.
+
+    APIKeyPool owns lifecycle management such as:
+        - selection
+        - cooldown
+        - disable
+        - success/failure statistics
+    """
+
+    key_id: str
+
+    api_key: str
+
+    status: APIKeyStatus = (
+        APIKeyStatus.ACTIVE
+    )
+
+    request_count: int = 0
+
+    success_count: int = 0
+
+    failure_count: int = 0
+
+    last_used_at: datetime | None = None
+
+    cooldown_until: datetime | None = None

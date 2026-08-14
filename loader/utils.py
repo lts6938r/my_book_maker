@@ -3,10 +3,10 @@ import tiktoken
 
 def prompt_config_to_kwargs(prompt_config):
     prompt_config = prompt_config or {}
-    return dict(
-        prompt_template=prompt_config.get("user", None),
-        prompt_sys_msg=prompt_config.get("system", None),
-    )
+    return {
+        "prompt_template": prompt_config.get("user", None),
+        "prompt_sys_msg": prompt_config.get("system", None),
+    }
 
 
 # ref: https://platform.openai.com/docs/guides/chat/introduction
@@ -38,14 +38,7 @@ def num_tokens_from_text(text, model="gpt-3.5-turbo-0301"):
     else:
         raise NotImplementedError(
             f"""num_tokens_from_messages() is not presently implemented for model {model}.
-  See https://github.com/openai/openai-python/blob/main/chatml.md for information on how messages are converted to tokens."""
+    See https://github.com/openai/openai-python/blob/main/chatml.md for information on how messages are converted to tokens."""
         )
 
 
-def num_tokens_from_text(text, model="gpt-3.5-turbo"):
-    """
-    Calculate the number of tokens in a given text for a specific model.
-    This function uses OpenAI's tiktoken library to estimate token count.
-    """
-    encoding = tiktoken.encoding_for_model(model)
-    return len(encoding.encode(text))

@@ -9,6 +9,15 @@ from .task_mapper import chapter_record_to_task
 class TaskLoader:
     """
     Load runnable ChapterTask objects into the runtime queue.
+
+    Only ChapterTask objects are loaded.
+
+    Runnable persistent states:
+
+        PENDING
+        RETRYING
+
+    SUCCESS / FAILED / CANCELLED chapters are never loaded.
     """
 
     def __init__(
@@ -19,7 +28,18 @@ class TaskLoader:
         self.chapter_repository = chapter_repository
         self.queue = queue
 
+    # =========================================================
+    # Load
+    # =========================================================
+
     def load(self) -> int:
+        """
+        Load all runnable chapters into the runtime queue.
+
+        Returns:
+            Number of ChapterTask objects enqueued.
+        """
+
         records = (
             self.chapter_repository.get_runnable()
         )
@@ -31,7 +51,9 @@ class TaskLoader:
                 record
             )
 
-            self.queue.enqueue(chapter_task)
+            self.queue.enqueue(
+                chapter_task
+            )
 
             loaded += 1
 

@@ -2,295 +2,219 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 
 
 class RateLimiter:
     """
-    Thread-safe API rate limiter.
+    Thread-safe process-local rate limiter.
 
-    Controls:
+    Responsibilities:
+        - limit concurrent requests
+        - limit request frequency within a time window
 
-    1. requests_per_second
-    Maximum request-start rate.
+    This class does not know anything about:
+        - API keys
+        - translation
+        - workers
+        - retries
 
-    2. max_concurrent
-    Optional maximum number of in-flight requests.
+    Usage:
 
-    Important:
-        Rate limiting and concurrency limiting are independent.
+        limiter = RateLimiter(
+            max_concurrent=2,
+            max_requests=10,
+            per_seconds=1.0,
+        )
 
-    Backward compatibility:
-
-        RateLimiter(20)
-        RateLimiter(rate=20)
-
-    both mean:
-
-        limit request rate to 20 requests/sec
-
-    without imposing a concurrency limit.
+        with limiter.limit():
+            make_request()
     """
 
     def __init__(
         self,
-        rate: float | None = None,
         *,
-        max_concurrent: int | None = None,
-        requests_per_second: float | None = None,
-    ):
-        # --------------------------------------------------
-        # Resolve rate alias
-        # --------------------------------------------------
-
-        if (
-            rate is not None
-            and requests_per_second is not None
-        ):
+        max_concurrent: int = 1,
+        max_requests: int = 10,
+        per_seconds: float = 1.0,
+    ) -> None:
+        if max_concurrent <= 0:
             raise ValueError(
-                "Specify only one of "
-                "'rate' or 'requests_per_second'"
+                "max_concurrent must be > 0"
             )
 
-        if requests_per_second is None:
-            requests_per_second = rate
-
-        # --------------------------------------------------
-        # Validate rate
-        # --------------------------------------------------
-
-        if (
-            requests_per_second is not None
-            and requests_per_second <= 0
-        ):
+        if max_requests <= 0:
             raise ValueError(
-                "rate must be greater than 0"
+                "max_requests must be > 0"
             )
 
-        # --------------------------------------------------
-        # Validate concurrency
-        # --------------------------------------------------
-
-        if (
-            max_concurrent is not None
-            and max_concurrent <= 0
-        ):
+        if per_seconds <= 0:
             raise ValueError(
-                "max_concurrent must be greater than 0"
+                "per_seconds must be > 0"
             )
 
-        self.rate = requests_per_second
+        self.max_concurrent = max_concurrent
+        self.max_requests = max_requests
+        self.per_seconds = per_seconds
 
-        self.requests_per_second = (
-            requests_per_second
-        )
+        self._condition = threading.Condition()
 
-        self.max_concurrent = (
-            max_concurrent
-        )
+        self._active_requests = 0
 
-        # --------------------------------------------------
-        # Optional concurrency semaphore
-        # --------------------------------------------------
+        self._window_start = time.monotonic()
+        self._requests = 0
 
-        self._semaphore = None
+    # ========================================================
+    # Public API
+    # ========================================================
 
-        if max_concurrent is not None:
-            self._semaphore = (
-                threading.BoundedSemaphore(
-                    max_concurrent
-                )
-            )
-
-        # --------------------------------------------------
-        # Rate state
-        # --------------------------------------------------
-
-        self._lock = threading.Lock()
-
-        self._last_request_at = 0.0
-
-        self._interval = (
-            1.0 / requests_per_second
-            if requests_per_second is not None
-            else 0.0
-        )
-
-    # ======================================================
-    # Acquire
-    # ======================================================
-
-    def acquire(
-        self,
-        timeout: float | None = None,
-    ) -> bool:
+    def acquire(self) -> None:
         """
-        Acquire permission for one request.
+        Acquire one request slot.
 
-        If max_concurrent is None, only rate limiting
-        is applied.
+        Blocks until both conditions are satisfied:
 
-        If timeout expires, TimeoutError is raised.
+            1. concurrent request limit is not exceeded
+            2. current rate window has capacity
         """
 
-        semaphore_acquired = False
+        with self._condition:
+            while True:
+                now = time.monotonic()
 
-        # --------------------------------------------------
-        # Optional concurrency control
-        # --------------------------------------------------
+                # ------------------------------------------------
+                # Reset rate window
+                # ------------------------------------------------
 
-        if self._semaphore is not None:
-
-            if timeout is None:
-                acquired = (
-                    self._semaphore.acquire()
+                elapsed = (
+                    now - self._window_start
                 )
 
-            else:
-                acquired = (
-                    self._semaphore.acquire(
-                        timeout=max(
-                            0.0,
-                            timeout,
-                        )
-                    )
+                if elapsed >= self.per_seconds:
+                    self._window_start = now
+                    self._requests = 0
+
+                # ------------------------------------------------
+                # Check concurrency
+                # ------------------------------------------------
+
+                concurrency_available = (
+                    self._active_requests
+                    < self.max_concurrent
                 )
 
-            if not acquired:
-                raise TimeoutError(
-                    "RateLimiter acquire timed out"
+                # ------------------------------------------------
+                # Check request rate
+                # ------------------------------------------------
+
+                rate_available = (
+                    self._requests
+                    < self.max_requests
                 )
 
-            semaphore_acquired = True
+                if (
+                    concurrency_available
+                    and rate_available
+                ):
+                    self._active_requests += 1
+                    self._requests += 1
+                    return
 
-        # --------------------------------------------------
-        # Rate control
-        # --------------------------------------------------
+                # ------------------------------------------------
+                # Calculate next wake-up time
+                # ------------------------------------------------
 
-        try:
-            self._wait_for_rate_limit(
-                timeout=timeout,
-            )
+                wait_seconds = self.per_seconds - (
+                    now - self._window_start
+                )
 
-            return True
+                if wait_seconds <= 0:
+                    wait_seconds = 0.001
 
-        except Exception:
-
-            if semaphore_acquired:
-                self._semaphore.release()
-
-            raise
-
-    # ======================================================
-    # Release
-    # ======================================================
+                self._condition.wait(
+                    timeout=wait_seconds
+                )
 
     def release(self) -> None:
         """
-        Release a concurrency slot.
+        Release one concurrent request slot.
 
-        If max_concurrent is not configured,
-        this is a no-op.
+        Must be called exactly once after a successful acquire().
         """
 
-        if self._semaphore is not None:
-            self._semaphore.release()
-
-    # ======================================================
-    # Rate waiting
-    # ======================================================
-
-    def _wait_for_rate_limit(
-        self,
-        timeout: float | None = None,
-    ) -> None:
-
-        # No rate limit configured.
-        if self._interval <= 0:
-            with self._lock:
-                self._last_request_at = (
-                    time.monotonic()
+        with self._condition:
+            if self._active_requests <= 0:
+                raise RuntimeError(
+                    "RateLimiter.release() called "
+                    "without a matching acquire()"
                 )
 
-            return
+            self._active_requests -= 1
 
-        wait_started = time.monotonic()
+            self._condition.notify_all()
 
-        while True:
+    def retry_after_seconds(self) -> float:
+        """
+        Return an estimated delay before the rate window
+        can accept another request.
 
-            with self._lock:
+        This does not account for concurrent capacity.
+        """
 
-                now = time.monotonic()
+        with self._condition:
+            now = time.monotonic()
 
-                elapsed = (
-                    now
-                    - self._last_request_at
-                )
-
-                remaining = (
-                    self._interval
-                    - elapsed
-                )
-
-                if remaining <= 0:
-
-                    self._last_request_at = now
-
-                    return
-
-            # ------------------------------------------------
-            # Timeout
-            # ------------------------------------------------
-
-            if timeout is not None:
-
-                waited = (
-                    time.monotonic()
-                    - wait_started
-                )
-
-                remaining_timeout = (
-                    timeout
-                    - waited
-                )
-
-                if remaining_timeout <= 0:
-                    raise TimeoutError(
-                        "RateLimiter rate wait timed out"
-                    )
-
-                sleep_for = min(
-                    remaining,
-                    remaining_timeout,
-                )
-
-            else:
-                sleep_for = remaining
-
-            time.sleep(
-                max(
-                    0.0,
-                    sleep_for,
-                )
+            elapsed = (
+                now - self._window_start
             )
 
-    # ======================================================
+            if elapsed >= self.per_seconds:
+                return 0.0
+
+            if self._requests < self.max_requests:
+                return 0.0
+
+            return max(
+                0.0,
+                self.per_seconds - elapsed,
+            )
+
+    # ========================================================
     # Context manager
-    # ======================================================
+    # ========================================================
 
-    @contextmanager
-    def limit(
+    def limit(self):
+        """
+        Context manager for one limited request.
+
+        Usage:
+
+            with limiter.limit():
+                make_request()
+        """
+
+        return _RateLimitContext(self)
+
+
+class _RateLimitContext:
+    """
+    Internal context manager used by RateLimiter.limit().
+    """
+
+    def __init__(
         self,
-        timeout: float | None = None,
-    ) -> Iterator[None]:
+        limiter: RateLimiter,
+    ) -> None:
+        self._limiter = limiter
 
-        self.acquire(
-            timeout=timeout,
-        )
+    def __enter__(self):
+        self._limiter.acquire()
+        return self
 
-        try:
-            yield
-
-        finally:
-            self.release()
+    def __exit__(
+        self,
+        exc_type,
+        exc_value,
+        traceback,
+    ):
+        self._limiter.release()
+        return False
