@@ -5,28 +5,58 @@ from openai import OpenAI
 
 
 class ClientPool:
-    def __init__(self, clients_config):
-        """
-        Initialize the client pool with a list of client configurations.
 
-        Args:
-            clients_config (list): A list of dictionaries, each containing 'api_key', 'base_url', and 'model'.
-        """
-        self.clients = [
-            {
-                "client": OpenAI(api_key=config["api_key"], base_url=config["base_url"]),
-                "model": config.get("model", "xxx"),  # Default to gpt-3.5-turbo if no model is specified
-            }
-            for config in clients_config
-        ]
-        self.client_cycle = cycle(self.clients)  # Create a round-robin cycle of clients
+    def __init__(
+        self,
+        clients_config,
+    ):
+        self.clients = []
+
+        for index, config in enumerate(
+            clients_config
+        ):
+            key_id = (
+                config.get("key_id")
+                or f"key-{index}"
+            )
+
+            self.clients.append(
+                {
+                    "key_id": key_id,
+                    "client": OpenAI(
+                        api_key=config["api_key"],
+                        base_url=config["base_url"],
+                    ),
+                    "model": config.get(
+                        "model",
+                        "xxx",
+                    ),
+                }
+            )
+
+        if not self.clients:
+            raise ValueError(
+                "ClientPool requires at least one client"
+            )
+
+        self.client_cycle = cycle(
+            self.clients
+        )
+
         self.lock = Lock()
 
-    def get_client(self):
+    def get_client(self) -> dict:
         """
-        Get the next client and its associated model in the pool in a thread-safe manner.
-        Returns:
-            dict: A dictionary containing the client and its associated model.
+        Return one client resource.
+
+        The returned object contains:
+
+            key_id
+            client
+            model
         """
+
         with self.lock:
-            return next(self.client_cycle)
+            return next(
+                self.client_cycle
+            )

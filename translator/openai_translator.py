@@ -1,16 +1,27 @@
+from __future__ import annotations
+
 import os
 import re
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from os import environ
-from threading import Lock
+from typing import Any
 
 from openai import RateLimitError
-from rich import print
+
+from translation.key_rate_limiter import KeyRateLimiter
+from translation.observability import (
+    get_logger,
+    log_context,
+    new_request_id,
+)
+from translation.rate_limiter import RateLimiter
+from translation.result import TranslationResponse
 
 from .base_translator import Base
 from .client_pool import ClientPool
+
+logger = get_logger(__name__)
+
 
 config = {
     "translator": {
@@ -20,16 +31,21 @@ config = {
     },
 }
 
+
 CHATGPT_CONFIG = config["translator"]["chatgptapi"]
+
 
 PROMPT_ENV_MAP = {
     "user": "BBM_CHATGPTAPI_USER_MSG_TEMPLATE",
     "system": "BBM_CHATGPTAPI_SYS_MSG",
 }
 
+
 class OpenaiAPI(Base):
     DEFAULT_PROMPT = (
-        "Please help me to translate the following text to {language}. Return only the translated content without including the origin text. Text: {text}"
+        "Please help me to translate the following text "
+        "to {language}. Return only the translated content "
+        "without including the origin text. Text: {text}"
     )
 
     def __init__(
@@ -41,237 +57,452 @@ class OpenaiAPI(Base):
         temperature=1.0,
         context_flag=True,
         context_paragraph_limit=3,
+        *,
+        rate_limiter: RateLimiter | None = None,
+        key_rate_limiter: KeyRateLimiter | None = None,
         **kwargs,
     ) -> None:
         super().__init__(None, language)
 
-        # Initialize the client pool
         self.client_pool = ClientPool(clients_config)
 
-        # default model can be overridden by environment or by callers
-        self.model = kwargs.get("model") or os.environ.get("OPENAI_API_MODEL") or "openai"
+        self.model = (
+            kwargs.get("model") or os.environ.get("OPENAI_API_MODEL") or "openai"
+        )
+
         self.prompt_template = (
             prompt_template
-            or environ.get(PROMPT_ENV_MAP["user"])
+            or os.environ.get(PROMPT_ENV_MAP["user"])
             or self.DEFAULT_PROMPT
         )
+
         self.prompt_sys_msg = (
             prompt_sys_msg
-            or environ.get("OPENAI_API_SYS_MSG")
-            or environ.get(PROMPT_ENV_MAP["system"])
+            or os.environ.get("OPENAI_API_SYS_MSG")
+            or os.environ.get(PROMPT_ENV_MAP["system"])
             or ""
         )
-        self.system_content = environ.get("OPENAI_API_SYS_MSG") or ""
-        self.temperature = temperature
-        self.context_flag = context_flag
-        self.context_paragraph_limit = context_paragraph_limit or CHATGPT_CONFIG["context_paragraph_limit"]
-        self._api_lock = Lock()
 
-    def create_messages(self, text, intermediate_messages=None):
+        self.system_content = os.environ.get("OPENAI_API_SYS_MSG") or ""
+
+        self.temperature = temperature
+
+        self.context_flag = context_flag
+
+        self.context_paragraph_limit = (
+            context_paragraph_limit or CHATGPT_CONFIG["context_paragraph_limit"]
+        )
+
+        self.rate_limiter = rate_limiter or RateLimiter(
+            max_concurrent=2,
+        )
+
+        self.key_rate_limiter = key_rate_limiter or KeyRateLimiter(
+            max_concurrent_per_key=1,
+        )
+
+    # =========================================================
+    # Prompt
+    # =========================================================
+
+    def create_messages(
+        self,
+        text,
+        intermediate_messages=None,
+    ):
         content = self.prompt_template.format(
-            text=text, language=self.language, crlf="\n"
+            text=text,
+            language=self.language,
+            crlf="\n",
         )
 
         sys_content = self.system_content or self.prompt_sys_msg.format(crlf="\n")
+
         messages = []
+
         if sys_content.strip():
-            messages.append({"role": "system", "content": sys_content})
+            messages.append(
+                {
+                    "role": "system",
+                    "content": sys_content,
+                }
+            )
         else:
-            messages.append({"role": "system", "content": "You are a professional translator."})
+            messages.append(
+                {
+                    "role": "system",
+                    "content": ("You are a professional translator."),
+                }
+            )
 
         if intermediate_messages:
             messages.extend(intermediate_messages)
 
-        messages.append({"role": "user", "content": content})
+        messages.append(
+            {
+                "role": "user",
+                "content": content,
+            }
+        )
+
         return messages
 
     def create_context_messages(self):
         messages = []
+
         if self.context_flag:
-            messages.append({"role": "user", "content": "\n".join(self.context_list)})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "\n".join(self.context_list),
+                }
+            )
+
             messages.append(
                 {
                     "role": "assistant",
                     "content": "\n".join(self.context_translated_list),
                 }
             )
+
         return messages
 
-    def create_chat_completion(self, text):
+    # =========================================================
+    # Client identity
+    # =========================================================
+
+    @staticmethod
+    def _client_key_id(
+        client_info: dict[str, Any],
+    ) -> str:
         """
-        Create a chat completion using the next available client in the pool.
+        Resolve a safe identifier for logging.
+
+        Never log the real API key.
         """
-        attempt_count = 0
-        max_attempts = len(self.client_pool.clients)  # Try all clients in the pool
-        single = getattr(self, "_single_client", None)
-        if single:
-            client = single.get("client") if isinstance(single, dict) else single["client"]
-            model = single.get("model") if isinstance(single, dict) else single["model"]
-            try:
-                messages = self.create_messages(text, self.create_context_messages())
+
+        key_id = (
+            client_info.get("key_id")
+            or client_info.get("id")
+            or client_info.get("name")
+        )
+
+        if key_id:
+            return str(key_id)
+
+        return "unknown-key"
+
+    # =========================================================
+    # API request
+    # =========================================================
+
+    def _request_completion(
+        self,
+        client_info: dict[str, Any],
+        text: str,
+    ):
+        client = client_info["client"]
+        model = client_info["model"]
+
+        key_id = self._client_key_id(client_info)
+
+        request_id = new_request_id()
+
+        with log_context(
+            api_key_id=key_id,
+            request_id=request_id,
+        ):
+            logger.info("translation API request started")
+
+            messages = self.create_messages(
+                text,
+                self.create_context_messages(),
+            )
+
+            with self.rate_limiter.limit(), self.key_rate_limiter.limit(key_id):
                 completion = client.chat.completions.create(
                     model=model,
                     messages=messages,
                     temperature=self.temperature,
                 )
-                return completion
-            except Exception as e:
-                print(f"[Error] Bound client failed to create completion: {e}")
-                traceback.print_exc()
-                raise
 
-        # Try each client in the pool once; if a client fails or returns an unexpected
-        # response, move on to the next client instead of raising immediately.
+            logger.info("translation API request succeeded")
+
+            return completion
+
+    # =========================================================
+    # Completion
+    # =========================================================
+
+    def create_chat_completion(
+        self,
+        text: str,
+    ) -> TranslationResponse:
+        """
+        Create a chat completion.
+
+        Returns both:
+            - API completion
+            - key_id used for this request
+        """
+
+        attempt_count = 0
+
+        max_attempts = max(
+            1,
+            len(self.client_pool.clients),
+        )
+
+        single = getattr(
+            self,
+            "_single_client",
+            None,
+        )
+
+        if single:
+            key_id = single["key_id"]
+            client = single["client"]
+            model = single["model"]
+
+            messages = self.create_messages(
+                text,
+                self.create_context_messages(),
+            )
+
+            completion = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=self.temperature,
+            )
+
+            return TranslationResponse(
+                completion=completion,
+                key_id=key_id,
+            )
+
         while attempt_count < max_attempts:
+            client_info = self.client_pool.get_client()
+
+            key_id = client_info["key_id"]
+            client = client_info["client"]
+            model = client_info["model"]
+
             try:
-                client_info = self.client_pool.get_client()  # Get the next client and its model from the pool
-                client = client_info["client"]
-                model = client_info["model"]  # Get the model associated with this client
-                messages = self.create_messages(text, self.create_context_messages())
-                
+                messages = self.create_messages(
+                    text,
+                    self.create_context_messages(),
+                )
+
                 completion = client.chat.completions.create(
-                    model=model,  # Use the model specified for this client
+                    model=model,
                     messages=messages,
                     temperature=self.temperature,
                 )
-                
-                return completion
-            except RateLimitError as e:
-                print(f"[RateLimitError] {e}. Trying next client...")
+
+                return TranslationResponse(
+                    completion=completion,
+                    key_id=key_id,
+                )
+
+            except RateLimitError as exc:
                 attempt_count += 1
-                time.sleep(2)  # Wait before retrying
-            except Exception as e:
-                print(f"[Error] Failed to create chat completion: {e}")
+
+                print(
+                    f"[RateLimitError] "
+                    f"key_id={key_id} "
+                    f"attempt={attempt_count}/{max_attempts}: "
+                    f"{exc}"
+                )
+
+                time.sleep(2)
+
+            except Exception as exc:
+                print(f"[TranslationError] key_id={key_id}: {exc}")
+
                 traceback.print_exc()
+
                 raise
-        raise Exception("All clients in the pool failed to process the request.")
 
-    def get_translation(self, text):
+        raise RuntimeError("All clients in the pool failed to process the request.")
+
+    # =========================================================
+    # Response parsing
+    # =========================================================
+
+    def get_translation(
+        self,
+        text: str,
+    ) -> tuple[str | None, str]:
         """
-        Get the translation for the given text using the client pool.
+        Return:
+
+            translated_text,
+            key_id
         """
-        completion = None
+
         try:
-            completion = self.create_chat_completion(text)
-        except Exception as e:
-            print(f"[Error] create_chat_completion raised: {e}")
+            response = self.create_chat_completion(text)
+
+        except Exception as exc:
+            print(f"[Error] create_chat_completion raised: {exc}")
             traceback.print_exc()
-            return None
 
-        # Defensive: ensure completion and choices exist
+            raise
+
+        completion = response.completion
+        key_id = response.key_id
+
         if not completion:
-            print("[Warn] create_chat_completion returned None")
-            return None
+            raise RuntimeError("create_chat_completion returned None")
 
-        # Safely extract content from completion. Support both object and dict shapes.
         content = None
+
         try:
-            choices = getattr(completion, "choices", None)
-            if not choices and isinstance(completion, dict):
+            choices = getattr(
+                completion,
+                "choices",
+                None,
+            )
+
+            if not choices and isinstance(
+                completion,
+                dict,
+            ):
                 choices = completion.get("choices")
 
-            if choices and len(choices) > 0:
+            if choices:
                 first = choices[0]
-                # try attribute access
-                msg = getattr(first, "message", None)
-                if msg is None and isinstance(first, dict):
+
+                msg = getattr(
+                    first,
+                    "message",
+                    None,
+                )
+
+                if msg is None and isinstance(
+                    first,
+                    dict,
+                ):
                     msg = first.get("message")
 
                 if isinstance(msg, dict):
                     content = msg.get("content")
                 else:
-                    content = getattr(msg, "content", None)
+                    content = getattr(
+                        msg,
+                        "content",
+                        None,
+                    )
+
         except Exception:
             traceback.print_exc()
 
         if content is None:
-            t_text = None
+            raise RuntimeError("Translation API returned empty content")
+
+        if isinstance(
+            content,
+            (bytes, bytearray),
+        ):
+            translated_text = content.decode(
+                "utf-8",
+                errors="replace",
+            )
         else:
-            try:
-                if isinstance(content, (bytes, bytearray)):
-                    t_text = content.decode("utf-8", errors="replace")
-                else:
-                    t_text = str(content)
-            except Exception:
-                traceback.print_exc()
-                t_text = None
+            translated_text = str(content)
+
+        if not translated_text.strip():
+            raise RuntimeError("Translation API returned empty content")
 
         if self.context_flag:
-            # save_context will normalize None -> "" to keep joins safe
-            self.save_context(text, t_text)
+            self.save_context(
+                text,
+                translated_text,
+            )
 
-        return t_text
+        return translated_text, key_id
 
-    def save_context(self, text, t_text):
-        if self.context_paragraph_limit > 0:
-            # Ensure we only store strings in translated list (join expects strings)
-            self.context_list.append(text)
-            self.context_translated_list.append("") if t_text is None else self.context_translated_list.append(str(t_text))
-            if len(self.context_list) > self.context_paragraph_limit:
-                self.context_list.pop(0)
-                self.context_translated_list.pop(0)
+    # =========================================================
+    # Translation
+    # =========================================================
 
-    def translate(self, text, needprint=True):
+    def translate(
+        self,
+        text,
+        needprint=True,
+    ) -> tuple[str, str]:
+        """
+        Return:
+
+            translated_text,
+            key_id
+        """
+
         if needprint:
-            print(re.sub("\n{3,}", "\n\n", text))
+            print(
+                re.sub(
+                    "\n{3,}",
+                    "\n\n",
+                    text,
+                )
+            )
 
-        attempt_count = 0
         max_attempts = 3
-        t_text = ""
 
-        while attempt_count < max_attempts:
+        for attempt in range(
+            1,
+            max_attempts + 1,
+        ):
             try:
-                t_text = self.get_translation(text)
-                break
-            except RateLimitError as e:
-                sleep_time = 10  # Fixed sleep time for rate limit errors
-                print(e, f"will sleep {sleep_time} seconds")
-                time.sleep(sleep_time)
-                attempt_count += 1
-                if attempt_count == max_attempts:
-                    print(f"Get {attempt_count} consecutive exceptions")
+                translated_text, key_id = self.get_translation(text)
+
+                if needprint:
+                    print(
+                        "[bold green]"
+                        + re.sub(
+                            "\n{3,}",
+                            "\n\n",
+                            translated_text,
+                        )
+                        + "[/bold green]"
+                    )
+
+                return translated_text, key_id
+
+            except RateLimitError as exc:
+                if attempt >= max_attempts:
                     raise
-            except Exception as e:
-                # If the exception indicates the content was blocked/inspected,
-                # return None so loader writes JSON null and continues.
-                msg = str(e)
-                print(msg)
-                traceback.print_exc()
-                return None
-        if needprint:
-            print("[bold green]" + re.sub("\n{3,}", "\n\n", t_text) + "[/bold green]")
 
-        return t_text
+                sleep_time = 2 ** (attempt - 1)
 
+                print(
+                    f"[RateLimitError] "
+                    f"attempt={attempt}/"
+                    f"{max_attempts}, "
+                    f"sleep={sleep_time}s: "
+                    f"{exc}"
+                )
 
-    def translate_list(self, plist):
-        """
-        Translate a list of paragraphs concurrently.
-        """
-        input_texts = [p.get_text().strip() for p in plist]
-        if not input_texts:
-            return []
+                time.sleep(sleep_time)
 
-        results = [None] * len(input_texts)
+        raise RuntimeError("Translation failed unexpectedly")
 
-        def translate_task(index, text):
-            if not text:  # Skip empty or invalid text
-                return index, None
-            try:
-                translated_text = self.translate(text, needprint=False)
-                return index, translated_text
-            except Exception as e:
-                msg = str(e)
-                print(f"[Error] Failed to translate text: {text}. Error: {msg}")
-                traceback.print_exc()
-                return index, None
+    # =========================================================
+    # Context
+    # =========================================================
 
-        with ThreadPoolExecutor(max_workers=2) as executor:  # Use 3 threads for 3 clients
-            future_to_index = {
-                executor.submit(translate_task, i, text): i for i, text in enumerate(input_texts)
-            }
-            for future in as_completed(future_to_index):
-                index, translated_text = future.result()
-                results[index] = translated_text
+    def save_context(
+        self,
+        text,
+        translated_text,
+    ):
+        if self.context_paragraph_limit <= 0:
+            return
 
-        return results
+        self.context_list.append(text)
+
+        self.context_translated_list.append(str(translated_text))
+
+        if len(self.context_list) > self.context_paragraph_limit:
+            self.context_list.pop(0)
+            self.context_translated_list.pop(0)

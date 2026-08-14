@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import random
 import signal
 import threading
 import time
@@ -11,6 +10,8 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar, cast
+
+from retry.policy import RetryPolicy
 
 
 class TaskStatus(str, Enum):
@@ -351,8 +352,6 @@ class JsonTaskRepository:
 class ErrorClassification(str, Enum):
     TRANSIENT = "TRANSIENT"
     PERMANENT = "PERMANENT"
-
-
 
 
 class RateLimiter:
@@ -773,34 +772,36 @@ TaskHandler = Callable[
 ]
 
 
+
+
+
 class WorkerPool:
     """
     Fixed-size worker pool.
 
     Responsibilities:
-
-    - start workers
-    - consume tasks
-    - invoke handler
-    - requeue retryable tasks
-    - guarantee task_done()
-    - isolate handler exceptions
-    - graceful shutdown
+        - start workers
+        - assign stable worker_id
+        - consume tasks
+        - invoke handler
+        - requeue retryable tasks
+        - guarantee task_done()
+        - isolate worker exceptions
+        - graceful shutdown
 
     It does NOT own:
-
-    - SQLite
-    - retry policy
-    - translation API
-    - API keys
-    - rate limiting
+        - SQLite
+        - retry policy
+        - translation API
+        - API key pool
+        - rate limiter
     """
 
     def __init__(
         self,
         *,
         queue: TaskQueue,
-        handler: TaskHandler,
+        handler,
         worker_count: int = 4,
     ):
         if worker_count <= 0:
@@ -821,23 +822,30 @@ class WorkerPool:
     # ========================================================
 
     def start(self) -> None:
+        """
+        Start all worker threads.
+
+        Every worker receives a stable worker_id.
+        """
+
         if self._started:
             return
 
         self._started = True
         self._stop_event.clear()
-
         self._workers = []
 
         for index in range(self.worker_count):
+            worker_id = f"worker-{index}"
+
             worker = threading.Thread(
-                target=self._worker_loop,
-                name=f"worker-{index}",
+                target=self.worker_loop,
+                args=(worker_id,),
+                name=worker_id,
                 daemon=True,
             )
 
             self._workers.append(worker)
-
             worker.start()
 
     def shutdown(
@@ -846,11 +854,19 @@ class WorkerPool:
         wait: bool = True,
         timeout: float | None = None,
     ) -> None:
+        """
+        Gracefully stop workers.
+
+        Existing tasks are allowed to finish unless the
+        process itself is terminated.
+        """
+
         if not self._started:
             return
 
         self._stop_event.set()
 
+        # Wake blocked dequeue() calls.
         self.queue.wake_workers(len(self._workers))
 
         if wait:
@@ -878,42 +894,106 @@ class WorkerPool:
         return self._started
 
     # ========================================================
-    # Worker
+    # Worker loop
     # ========================================================
 
-    def _worker_loop(self) -> None:
-        while True:
-            task = self.queue.dequeue(timeout=0.5)
+    def worker_loop(
+        self,
+        worker_id: str,
+    ) -> None:
+        """
+        Main worker loop.
+
+        worker_id is explicitly propagated to the handler.
+        """
+
+        while not self._stop_event.is_set():
+            task = self.queue.dequeue()
 
             if task is None:
-                if self._stop_event.is_set():
-                    return
-
                 continue
 
             try:
-                self._execute(task)
+                result = self._invoke_handler(
+                    task,
+                    worker_id,
+                )
 
-            except Exception:
-                # Worker 本身绝不能因为单个 task
-                # 或 handler 异常而死亡。
-                #
-                # 这里不重新 raise。
-                #
-                # 后续 P1.1 可以接入 structured logging。
-                pass
+                self._handle_result(
+                    task,
+                    result,
+                    worker_id,
+                )
+
+            except Exception as exc:
+                self._handle_worker_exception(
+                    task,
+                    exc,
+                    worker_id,
+                )
 
             finally:
+                # Exactly one task_done() for every
+                # real queue item dequeued.
                 self.queue.task_done()
 
-    def _execute(
+    # ========================================================
+    # Handler compatibility
+    # ========================================================
+
+    def _invoke_handler(
         self,
         task: Task,
+        worker_id: str,
+    ) -> Any:
+        """
+        Invoke both old-style and new-style handlers.
+
+        New:
+            handler(task, pool, worker_id)
+
+        Old:
+            handler(task, pool)
+
+        This compatibility layer allows the P3 refactor
+        to be introduced incrementally.
+        """
+
+        try:
+            return self.handler(
+                task,
+                self,
+                worker_id,
+            )
+
+        except TypeError as exc:
+            # Only fall back for argument-signature
+            # compatibility.
+
+            message = str(exc)
+
+            if (
+                "positional argument" not in message
+                and "positional arguments" not in message
+                and "required positional argument" not in message
+            ):
+                raise
+
+            return self.handler(
+                task,
+                self,
+            )
+
+    # ========================================================
+    # Result
+    # ========================================================
+
+    def _handle_result(
+        self,
+        task: Task,
+        result: TaskExecutionResult,
+        worker_id: str,
     ) -> None:
-        result = self.handler(
-            task,
-            self,
-        )
 
         if not isinstance(
             result,
@@ -923,6 +1003,32 @@ class WorkerPool:
 
         if result.status == TaskExecutionStatus.RETRY:
             self.queue.enqueue(task)
+
+    # ========================================================
+    # Worker exception
+    # ========================================================
+
+    def _handle_worker_exception(
+        self,
+        task: Task,
+        exc: Exception,
+        worker_id: str,
+    ) -> None:
+        """
+        Worker-level exception isolation.
+
+        A handler exception must not kill the worker thread.
+
+        Retry policy remains outside WorkerPool.
+        """
+
+        # Keep this deliberately defensive.
+
+        try:
+            if hasattr(task, "error"):
+                task.error = str(exc)
+        except Exception:
+            pass
 
 
 class StructuredLogger:
