@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import time
+
 from persistence.repository import (
     TaskRepository,
 )
+from retry.backoff import ExponentialBackoff
+from retry.policy import RetryPolicy
 from task_system import (
     Task,
     TaskExecutionResult,
@@ -12,26 +16,38 @@ from task_system import (
 
 class PersistentTaskHandler:
     """
-    Adapter between WorkerPool and persistence.
+    Persistent execution adapter.
 
-    WorkerPool does not know SQLite.
+    Responsibilities:
 
-    This handler coordinates:
+    - transition persisted task to RUNNING
+    - execute business operation
+    - classify failures
+    - apply retry policy
+    - persist retry count
+    - persist RETRYING / FAILED / SUCCESS
+    - apply retry backoff
 
-        runtime Task
-            ↓
-        persistence state
-            ↓
-        business execution
+    WorkerPool remains unaware of retry semantics.
     """
 
     def __init__(
         self,
+        *,
         repository: TaskRepository,
         executor,
+        retry_policy: RetryPolicy | None = None,
+        backoff: ExponentialBackoff | None = None,
     ):
         self.repository = repository
         self.executor = executor
+
+        self.retry_policy = (
+            retry_policy
+            or RetryPolicy()
+        )
+
+        self.backoff = backoff
 
     def __call__(
         self,
@@ -41,44 +57,53 @@ class PersistentTaskHandler:
 
         task_id = task.task_id
 
+        record = self.repository.get_task(
+            task_id
+        )
+
+        if record is None:
+            return (
+                TaskExecutionResult.failure_result(
+                    f"Task does not exist: {task_id}"
+                )
+            )
+
+        current_status = record[
+            "status"
+        ]
+
+        # ----------------------------------------------------
+        # Only runnable states may enter execution.
+        # ----------------------------------------------------
+
+        if current_status not in {
+            TaskStatus.PENDING.value,
+            TaskStatus.RETRYING.value,
+        }:
+            return (
+                TaskExecutionResult.failure_result(
+                    f"Task {task_id} is not runnable: "
+                    f"{current_status}"
+                )
+            )
+
         # ----------------------------------------------------
         # PENDING / RETRYING -> RUNNING
         # ----------------------------------------------------
 
-        current = self.repository.get_task(
-            task_id
-        )
-
-        if current is None:
-            error = (
-                f"Task does not exist: "
-                f"{task_id}"
-            )
-
-            return (
-                TaskExecutionResult.failure_result(
-                    error
-                )
-            )
-
-        current_status = current["status"]
-
-        if current_status in {
-            TaskStatus.PENDING.value,
-            TaskStatus.RETRYING.value,
-        } and not self.repository.update_status(
+        if not self.repository.update_status(
             task_id,
             TaskStatus.RUNNING,
         ):
             return (
                 TaskExecutionResult.failure_result(
-                    "Failed to transition "
+                    f"Failed to transition "
                     f"{task_id} to RUNNING"
                 )
             )
 
         # ----------------------------------------------------
-        # Execute business task
+        # Execute business operation
         # ----------------------------------------------------
 
         try:
@@ -87,22 +112,13 @@ class PersistentTaskHandler:
             )
 
         except Exception as exc:
-            error = str(exc)
-
-            self.repository.update_status(
-                task_id,
-                TaskStatus.FAILED,
-                error=error,
-            )
-
-            return (
-                TaskExecutionResult.failure_result(
-                    error
-                )
+            return self._handle_exception(
+                task,
+                exc,
             )
 
         # ----------------------------------------------------
-        # SUCCESS
+        # Explicit result
         # ----------------------------------------------------
 
         if result.status == "SUCCESS":
@@ -115,47 +131,119 @@ class PersistentTaskHandler:
                 TaskExecutionResult.success_result()
             )
 
-        # ----------------------------------------------------
-        # RETRY
-        # ----------------------------------------------------
-
         if result.status == "RETRY":
-            error = result.error
-
-            retry_count = (
-                self.repository.increment_retry(
-                    task_id,
-                    error,
-                )
+            error = RuntimeError(
+                result.error
+                or "retry requested"
             )
 
-            self.repository.update_status(
-                task_id,
-                TaskStatus.RETRYING,
-                error=error,
+            return self._handle_exception(
+                task,
+                error,
             )
 
-            return (
-                TaskExecutionResult.retry_result(
-                    error or
-                    f"retry #{retry_count}"
-                )
-            )
-
-        # ----------------------------------------------------
-        # FAILURE
-        # ----------------------------------------------------
-
-        error = result.error
+        error = RuntimeError(
+            result.error
+            or "task failed"
+        )
 
         self.repository.update_status(
             task_id,
             TaskStatus.FAILED,
-            error=error,
+            error=str(error),
         )
 
         return (
             TaskExecutionResult.failure_result(
-                error or "task failed"
+                str(error)
+            )
+        )
+
+    # ========================================================
+    # Exception / Retry
+    # ========================================================
+
+    def _handle_exception(
+        self,
+        task: Task,
+        error: BaseException,
+    ) -> TaskExecutionResult:
+
+        task_id = task.task_id
+
+        record = self.repository.get_task(
+            task_id
+        )
+
+        if record is None:
+            return (
+                TaskExecutionResult.failure_result(
+                    f"Task does not exist: {task_id}"
+                )
+            )
+
+        retry_count = int(
+            record.get(
+                "retry_count",
+                0,
+            )
+        )
+
+        decision = (
+            self.retry_policy.should_retry(
+                error,
+                retry_count,
+            )
+        )
+
+        if not decision.retry:
+            self.repository.update_status(
+                task_id,
+                TaskStatus.FAILED,
+                error=str(error),
+            )
+
+            return (
+                TaskExecutionResult.failure_result(
+                    str(error)
+                )
+            )
+
+        # ----------------------------------------------------
+        # Increment retry counter FIRST.
+        # ----------------------------------------------------
+
+        new_retry_count = (
+            self.repository.increment_retry(
+                task_id,
+                error=str(error),
+            )
+        )
+
+        # ----------------------------------------------------
+        # Persist RETRYING.
+        # ----------------------------------------------------
+
+        self.repository.update_status(
+            task_id,
+            TaskStatus.RETRYING,
+            error=str(error),
+        )
+
+        # ----------------------------------------------------
+        # Backoff.
+        # ----------------------------------------------------
+
+        if self.backoff is not None:
+            delay = self.backoff.delay(
+                new_retry_count - 1
+            )
+
+            if delay > 0:
+                time.sleep(delay)
+
+        return (
+            TaskExecutionResult.retry_result(
+                str(error)
             )
         )
