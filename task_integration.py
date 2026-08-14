@@ -81,13 +81,33 @@ def translate_paragraph(
     worker_id: str | None = None,
 ) -> ParagraphTranslationResult:
 
-    translated_text = gateway.translate(
-        text,
-        language,
-        task_id=task_id,
-        chapter_id=chapter_id,
-        worker_id=worker_id,
+    translate_with_metadata = getattr(
+        gateway,
+        "translate_with_metadata",
+        None,
     )
+
+    if translate_with_metadata is not None:
+        gateway_result = translate_with_metadata(
+            text,
+            language,
+            task_id=task_id,
+            chapter_id=chapter_id,
+            worker_id=worker_id,
+        )
+        translated_text = gateway_result.translated_text
+        key_id = gateway_result.key_id
+    else:
+        # Keep lightweight test doubles compatible with the string gateway
+        # contract while production TranslationGateway supplies key metadata.
+        translated_text = gateway.translate(
+            text,
+            language,
+            task_id=task_id,
+            chapter_id=chapter_id,
+            worker_id=worker_id,
+        )
+        key_id = None
 
     if translated_text is None:
         raise RuntimeError("Translation gateway returned None")
@@ -100,7 +120,7 @@ def translate_paragraph(
     return ParagraphTranslationResult(
         translated_text=translated_text,
         worker_id=worker_id,
-        key_id=None,
+        key_id=key_id,
     )
 
 
@@ -548,7 +568,7 @@ class JSONFileTaskExecutor:
                     self._log_translation(
                         para=para,
                         worker_id=worker_id,
-                        key_id=result.key_id,
+                        key_id=hash(result.key_id),
                     )
 
                 self.persist_results()

@@ -144,6 +144,7 @@ class OpenaiAPI(Base):
             self.client_configs[api_key] = {
                 "base_url": str(base_url),
                 "model": str(model),
+                "key_id": str(item.get("key_id") or api_key),
             }
 
         # -----------------------------------------------------
@@ -191,6 +192,10 @@ class OpenaiAPI(Base):
             self.clients[api_key] = OpenAI(
                 api_key=api_key,
                 base_url=base_url,
+                # API-level retry belongs to TranslationGateway.  Keeping
+                # the SDK at one attempt prevents nested backoff and duplicate
+                # 429 handling.
+                max_retries=0,
             )
 
         return (
@@ -392,6 +397,7 @@ class OpenaiAPI(Base):
         text: str,
         *,
         api_key: str,
+        key_id: str | None = None,
         chapter_id: str | None = None,
     ):
 
@@ -402,7 +408,7 @@ class OpenaiAPI(Base):
             self.create_context_messages(chapter_id),
         )
 
-        key_id = self._safe_key_id(api_key)
+        key_id = key_id or self.client_configs[api_key]["key_id"]
 
         request_id = new_request_id()
 
@@ -413,10 +419,10 @@ class OpenaiAPI(Base):
             logger.info("translation API request started")
 
             try:
-                completion = client.chat.completions.create(
+                completion = self._request_completion(
+                    client=client,
                     model=model,
                     messages=messages,
-                    temperature=self.temperature,
                 )
 
             except Exception as exc:
@@ -428,6 +434,26 @@ class OpenaiAPI(Base):
 
             return completion
 
+    def _request_completion(
+        self,
+        *,
+        client: OpenAI,
+        model: str,
+        messages: list[dict[str, str]],
+    ) -> Any:
+        """Perform exactly one SDK request.
+
+        Retry, cooldown, key failover and backoff are intentionally handled
+        by TranslationGateway.  This method is the single OpenAI request
+        entry point so no lower layer can accidentally add another retry loop.
+        """
+
+        return client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=self.temperature,
+        )
+
     # =========================================================
     # Response
     # =========================================================
@@ -437,12 +463,14 @@ class OpenaiAPI(Base):
         text: str,
         *,
         api_key: str,
+        key_id: str | None = None,
         chapter_id: str | None = None,
     ) -> str:
 
         completion = self.create_chat_completion(
             text,
             api_key=api_key,
+            key_id=key_id,
             chapter_id=chapter_id,
         )
 
@@ -544,6 +572,7 @@ class OpenaiAPI(Base):
             translated_text = self.get_translation(
                 text,
                 api_key=api_key,
+                key_id=key_id,
                 chapter_id=chapter_id,
             )
 

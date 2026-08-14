@@ -1,10 +1,14 @@
 [
   {
-    "original": "The old library stood at the end of the street.",
-    "translated": "古老的图书馆矗立在街道的尽头。"
+    "original": "AI-powered language models are transforming how we communicate, but they still struggle with subtle nuances and regional slang. If you're relying on automated translation for a critical business email, double-checking the output isn't just a good idea—it's essential.",
+    "translated": "人工智能语言模型正在改变我们的沟通方式，但它们仍难以处理微妙之处和地区俚语。如果您依赖自动翻译处理关键商务邮件，仔细核对输出结果不仅是个好建议，更是至关重要的。"
   },
   {
-    "original": "Nobody had entered it for more than twenty years.",
-    "translated": "二十多年来，没有人进去过。"
+    "original": "Despite macroeconomic headwinds and persistent supply chain bottlenecks, the semiconductor giant reported a surprising 12% surge in quarterly revenue, driven largely by unprecedented demand for high-performance computing architecture.",
+    "translated": "尽管面临宏观经济逆风和持续的供应链瓶颈，这家半导体巨头仍报告季度营收意外激增 12%，主要得益于对高性能计算架构的空前需求。"
+  },
+  {
+    "original": "Neuroplasticity refers to the brain's remarkable ability to reorganize itself by forming new neural connections throughout life. This dynamic process allows neurons to compensate for injury and adjust their activities in response to new experiences.",
+    "translated": "神经可塑性是指大脑终生通过形成新的神经连接来重组自身的非凡能力。这一动态过程使神经元能够补偿损伤，并根据新经验调整其活动。"
   }
 ]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from translation.api_key_pool import APIKeyPool
@@ -14,6 +15,14 @@ from .exceptions import (
     TranslationTimeoutError,
 )
 from .key_rate_limiter import KeyRateLimiter, RateLimiter
+
+
+@dataclass(frozen=True)
+class TranslationGatewayResult:
+    """Successful translation plus the key used for the request."""
+
+    translated_text: str
+    key_id: str
 
 
 class TranslationGateway:
@@ -75,6 +84,20 @@ class TranslationGateway:
 
         WorkerPool is NOT involved here.
         """
+
+        return self.translate_with_metadata(
+            text,
+            language,
+            **kwargs,
+        ).translated_text
+
+    def translate_with_metadata(
+        self,
+        text: str,
+        language: str,
+        **kwargs: Any,
+    ) -> TranslationGatewayResult:
+        """Translate with API-level reliability and return key metadata."""
 
         last_error: Exception | None = None
 
@@ -172,7 +195,10 @@ class TranslationGateway:
                                 key_id
                             )
 
-                            return str(result)
+                            return TranslationGatewayResult(
+                                translated_text=str(result),
+                                key_id=key_id,
+                            )
 
             except (
                 TranslationRateLimitError,
