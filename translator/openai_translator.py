@@ -54,6 +54,46 @@ PROMPT_ENV_MAP = {
 }
 
 
+# BCP-47 style codes are resolved by strong cloud models but NOT by
+# small local translation models: asked for "zh-hans" they may pick
+# the wrong target language entirely (observed: Japanese).  The
+# prompt must therefore carry a human-readable language name,
+# ideally with the name in its native script.
+LANGUAGE_NAMES = {
+    "zh-hans": "Simplified Chinese (简体中文)",
+    "zh-hant": "Traditional Chinese (繁體中文)",
+    "zh-cn": "Simplified Chinese (简体中文)",
+    "zh-tw": "Traditional Chinese (繁體中文)",
+    "zh": "Chinese (中文)",
+    "ja": "Japanese (日本語)",
+    "ko": "Korean (한국어)",
+    "en": "English",
+    "fr": "French (français)",
+    "de": "German (Deutsch)",
+    "es": "Spanish (español)",
+    "pt": "Portuguese (português)",
+    "it": "Italian (italiano)",
+    "ru": "Russian (русский)",
+    "ar": "Arabic (العربية)",
+}
+
+
+def language_display_name(language: str) -> str:
+    """
+    Resolve a language code to a prompt-friendly display name.
+
+    Unknown values pass through unchanged so custom language
+    strings keep working.
+    """
+    if not isinstance(language, str):
+        return str(language)
+
+    return LANGUAGE_NAMES.get(
+        language.strip().lower(),
+        language,
+    )
+
+
 class OpenaiAPI(Base):
     DEFAULT_PROMPT = (
         "Please help me to translate the following text "
@@ -61,9 +101,7 @@ class OpenaiAPI(Base):
         "without including the origin text. "
         "Keep proper nouns such as personal names, place names "
         "and organization names in their original written form; "
-        "do not translate or transliterate them. "
-        "When translating into Japanese or Korean, such names "
-        "may be kept in Chinese characters. "
+        "do not translate or transliterate them.{name_clause} "
         "Text: {text}"
     )
 
@@ -74,10 +112,40 @@ class OpenaiAPI(Base):
         "do not translate or transliterate them into the target "
         "language. For example, \"Napoleon\" stays \"Napoleon\", "
         "\"London\" stays \"London\". "
-        "When translating into Japanese or Korean, such names "
-        "may be kept in Chinese characters instead. "
         "Output only the translation."
     )
+
+    # Only relevant for Japanese/Korean targets.  Mentioning
+    # Japanese inside the prompt for OTHER targets acts as a
+    # distractor for small local translation models, which then
+    # translate into Japanese (observed with Hy-MT2: 4/5 runs).
+    JP_KR_NAME_CLAUSE = (
+        " When translating into Japanese or Korean, "
+        "such names may be kept in Chinese characters "
+        "instead."
+    )
+
+    JP_KR_LANGUAGES = {
+        "ja",
+        "japanese",
+        "jp",
+        "ko",
+        "korean",
+        "kr",
+    }
+
+    def _name_clause(self) -> str:
+        """
+        JP/KR name rule, only when the target language needs it.
+        """
+        language = str(
+            self.language or ""
+        ).strip().lower()
+
+        if language in self.JP_KR_LANGUAGES:
+            return self.JP_KR_NAME_CLAUSE
+
+        return ""
 
     def __init__(
         self,
@@ -241,7 +309,10 @@ class OpenaiAPI(Base):
     ):
         content = self.prompt_template.format(
             text=text,
-            language=self.language,
+            language=language_display_name(
+                self.language
+            ),
+            name_clause=self._name_clause(),
             crlf="\n",
         )
 
@@ -251,23 +322,18 @@ class OpenaiAPI(Base):
         else:
             sys_content = self.prompt_sys_msg.format(crlf="\n")
 
-        messages = []
-
-        if sys_content.strip():
-            messages.append(
-                {
-                    "role": "system",
-                    "content": sys_content,
-                }
+        if not sys_content.strip():
+            sys_content = (
+                self.DEFAULT_SYS_MSG
+                + self._name_clause()
             )
 
-        else:
-            messages.append(
-                {
-                    "role": "system",
-                    "content": self.DEFAULT_SYS_MSG,
-                }
-            )
+        messages = [
+            {
+                "role": "system",
+                "content": sys_content,
+            }
+        ]
 
         if intermediate_messages:
             messages.extend(intermediate_messages)

@@ -13,3 +13,4 @@ test_books
 client_config.json
 test_data
 tasks.db
+client_config_old.json

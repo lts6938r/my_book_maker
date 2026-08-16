@@ -232,6 +232,19 @@ loader.rebuild_from_json_dir(
   行缓冲；`configure_logging` 在已有 handler 时也设置 level，
   `cmd_translate` 入口统一调用。
 
+**11. 小型本地模型把英文译成日语（两个叠加诱因）**
+- 现象：切换到本地 Hy-MT2 跑真实测试，输出为日语而非简体中文；
+  且故障是间歇性的（同批 3 章中仅部分章节中招）。
+- 根因一：`{language}` 把 BCP-47 代码 `zh-hans` 原样填进 prompt，强模型
+  能推断、小模型不能，目标语言处于含糊状态。
+- 根因二：名称保持规则里固定的 "When translating into Japanese or
+  Korean…" 字句在目标为中文时是纯干扰项——目标含糊时小模型会抓住
+  "Japanese" 直接输出日语（对照实验：带该字句 4/5 输出日语，去掉 0/5）。
+- 修复：1) `language_display_name()` 把语言代码映射为
+  "Simplified Chinese (简体中文)" 式可读名（未知值透传，兼容自定义语言串）；
+  2) JP/KR 字句改为动态拼接，仅在目标语言为日/韩时注入 prompt；
+  3) 真实测试增加全章节语言断言（含 CJK、不含假名），此类错误不再漏检。
+
 ## 项目结构
 
 ```
@@ -277,7 +290,10 @@ python scripts/medium_batch_analyze.py test_data/medium_batch.log   # 统计 429
 - 持久化粒度为**章节**：章节完成才写 JSON；中断章节在进程内重试时利用内存状态从失败段
   继续，但跨进程恢复会整章重翻。
 - 名称保持为 prompt 级约束（默认 system message 携带规则），受模型遵循度影响，
-  不做 100% 强保证；自定义 prompt 时由自定义内容接管。
+  不做 100% 强保证；自定义 prompt 时由自定义内容接管。其中"日/韩目标可保持
+  汉字"的规则**仅在目标语言为日/韩时**拼入 prompt——小模型会被无关语言字句
+  带偏目标语言（见 Bug 11）。prompt 中的目标语言始终使用可读名称
+  （`zh-hans` → `Simplified Chinese (简体中文)`）。
 - `hash(key_id)` 的 key 指纹按进程随机（Python hash 加盐），仅用于单次运行内的
   key 分布统计，跨日志不可比对。
 - **已知未修复限制**：APIKeyPool 无在途（in-flight）感知——当一个 Key 的请求
