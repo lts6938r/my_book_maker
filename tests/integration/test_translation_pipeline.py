@@ -225,6 +225,7 @@ def test_translation_pipeline_persists_success(
     queue.task_done()
 
     record = chapter_repository.get(
+        "task-1",
         "chapter-1"
     )
 

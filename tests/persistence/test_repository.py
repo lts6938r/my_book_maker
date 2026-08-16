@@ -210,6 +210,7 @@ def test_chapter_create_and_get(
     )
 
     record = chapter_repository.get(
+        "task-1",
         "chapter-1"
     )
 
@@ -239,11 +240,13 @@ def test_chapter_status_update(
     )
 
     assert chapter_repository.update_status(
+        "task-1",
         "chapter-1",
         ChapterTaskStatus.RUNNING,
     )
 
     record = chapter_repository.get(
+        "task-1",
         "chapter-1"
     )
 
@@ -273,11 +276,13 @@ def test_chapter_success_sets_finished_at(
     )
 
     chapter_repository.update_status(
+        "task-1",
         "chapter-1",
         ChapterTaskStatus.SUCCESS,
     )
 
     record = chapter_repository.get(
+        "task-1",
         "chapter-1"
     )
 
@@ -307,17 +312,20 @@ def test_chapter_retry_count_is_independent_of_status(
     )
 
     chapter_repository.update_status(
+        "task-1",
         "chapter-1",
         ChapterTaskStatus.FAILED,
     )
 
     retry_count = chapter_repository.increment_retry(
+        "task-1",
         "chapter-1"
     )
 
     assert retry_count == 1
 
     record = chapter_repository.get(
+        "task-1",
         "chapter-1"
     )
 

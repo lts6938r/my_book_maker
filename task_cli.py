@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from task_system import (
 )
 from translation.api_key_pool import APIKeyPool
 from translation.key_rate_limiter import KeyRateLimiter
+from translation.observability import configure_logging
 from translation.rate_limiter import RateLimiter
 from translation.translation_gateway import TranslationGateway
 from translator.openai_translator import OpenaiAPI
@@ -318,6 +320,24 @@ def cmd_translate(
 
     json_dir = args.translate_json_dir
 
+    configure_logging()
+
+    # When stdout is redirected to a file (background runs), Python
+    # block-buffers it, so [Task] progress lines only appear after the
+    # process exits.  Line buffering keeps the log file live.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(
+            stream,
+            "reconfigure",
+            None,
+        )
+
+        if reconfigure is not None:
+            try:
+                reconfigure(line_buffering=True)
+            except Exception:
+                pass
+
     print(
         f"[Task CLI] Translating JSON files in "
         f"{json_dir}"
@@ -579,7 +599,8 @@ def cmd_translate(
 
         existing_chapter = (
             chapter_repository.get(
-                chapter_id
+                task_id,
+                chapter_id,
             )
         )
 
@@ -678,6 +699,7 @@ def cmd_translate(
     ) -> None:
 
         chapter_repository.update_status(
+            chapter_task.task_id,
             chapter_task.chapter_id,
             ChapterTaskStatus.RUNNING,
         )
@@ -726,11 +748,13 @@ def cmd_translate(
             )
 
         chapter_repository.increment_retry(
+            chapter_task.task_id,
             chapter_task.chapter_id,
             error,
         )
 
         chapter_repository.update_status(
+            chapter_task.task_id,
             chapter_task.chapter_id,
             ChapterTaskStatus.RETRYING,
             error=error,
@@ -748,6 +772,7 @@ def cmd_translate(
     ) -> None:
 
         chapter_repository.update_status(
+            chapter_task.task_id,
             chapter_task.chapter_id,
             ChapterTaskStatus.SUCCESS,
         )
@@ -781,6 +806,7 @@ def cmd_translate(
     ) -> None:
 
         chapter_repository.update_status(
+            chapter_task.task_id,
             chapter_task.chapter_id,
             ChapterTaskStatus.FAILED,
             error=error,
@@ -861,9 +887,12 @@ def cmd_translate(
                 "for all ChapterTasks."
             )
 
+            # shutdown() stops workers from taking new chapters and
+            # lets in-flight chapters finish.  Not-yet-started
+            # chapters stay PENDING in SQLite and are re-enqueued by
+            # recovery on the next run.
             pool.shutdown(
                 wait=True,
-                cancel_pending=True,
             )
 
         else:
@@ -880,7 +909,6 @@ def cmd_translate(
 
         pool.shutdown(
             wait=True,
-            cancel_pending=True,
         )
 
     except Exception:
@@ -889,7 +917,6 @@ def cmd_translate(
 
             pool.shutdown(
                 wait=True,
-                cancel_pending=True,
             )
 
         except Exception:

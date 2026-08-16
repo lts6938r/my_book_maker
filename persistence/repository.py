@@ -808,25 +808,35 @@ class ChapterRepository:
 
     def get(
         self,
+        task_id: str,
         chapter_id: str,
     ) -> dict[str, Any] | None:
+        """
+        Fetch one chapter by its composite identity.
+
+        ChapterTask is identified by (task_id, chapter_id); querying
+        by chapter_id alone would leak state across tasks/books.
+        """
         with self.database.connection() as connection:
             row = connection.execute(
                 """
                 SELECT *
                 FROM chapters
-                WHERE chapter_id = ?
+                WHERE
+                    task_id = ?
+                    AND chapter_id = ?
                 """,
-                (chapter_id,),
+                (task_id, chapter_id),
             ).fetchone()
 
         return dict(row) if row is not None else None
 
     def get_by_id(
         self,
+        task_id: str,
         chapter_id: str,
     ) -> dict[str, Any] | None:
-        return self.get(chapter_id)
+        return self.get(task_id, chapter_id)
 
     def get_by_task(
         self,
@@ -929,6 +939,7 @@ class ChapterRepository:
 
     def update_status(
         self,
+        task_id: str,
         chapter_id: str,
         status: ChapterTaskStatus | str,
         *,
@@ -977,7 +988,9 @@ class ChapterRepository:
                         THEN ?
                         ELSE finished_at
                     END
-                WHERE chapter_id = ?
+                WHERE
+                    task_id = ?
+                    AND chapter_id = ?
                 """,
                 (
                     status_value,
@@ -989,6 +1002,7 @@ class ChapterRepository:
                     now,
                     status_value,
                     finished_at,
+                    task_id,
                     chapter_id,
                 ),
             )
@@ -1056,7 +1070,10 @@ class ChapterRepository:
         source_hash: str | None = None,
         result_path: str | None = None,
     ) -> bool:
-        existing = self.get(task.chapter_id)
+        existing = self.get(
+            task.task_id,
+            task.chapter_id,
+        )
 
         if existing is None:
             return self.create(
@@ -1074,6 +1091,7 @@ class ChapterRepository:
 
     def increment_retry(
         self,
+        task_id: str,
         chapter_id: str,
         error: str | None = None,
     ) -> int:
@@ -1098,29 +1116,40 @@ class ChapterRepository:
                     retry_count = retry_count + 1,
                     error = COALESCE(?, error),
                     updated_at = ?
-                WHERE chapter_id = ?
+                WHERE
+                    task_id = ?
+                    AND chapter_id = ?
                 """,
                 (
                     error,
                     now,
+                    task_id,
                     chapter_id,
                 ),
             )
 
             if cursor.rowcount != 1:
-                raise KeyError(f"Chapter does not exist: {chapter_id}")
+                raise KeyError(
+                    f"Chapter does not exist: "
+                    f"{task_id}/{chapter_id}"
+                )
 
             row = connection.execute(
                 """
                 SELECT retry_count
                 FROM chapters
-                WHERE chapter_id = ?
+                WHERE
+                    task_id = ?
+                    AND chapter_id = ?
                 """,
-                (chapter_id,),
+                (task_id, chapter_id),
             ).fetchone()
 
         if row is None:
-            raise KeyError(f"Chapter does not exist: {chapter_id}")
+            raise KeyError(
+                f"Chapter does not exist: "
+                f"{task_id}/{chapter_id}"
+            )
 
         return int(row["retry_count"])
 
@@ -1130,6 +1159,7 @@ class ChapterRepository:
 
     def update_result(
         self,
+        task_id: str,
         chapter_id: str,
         *,
         result_path: str | None = None,
@@ -1150,14 +1180,16 @@ class ChapterRepository:
             assignments.append("source_hash = ?")
             values.append(source_hash)
 
-        values.append(chapter_id)
+        values.extend((task_id, chapter_id))
 
         with self.database.connection() as connection:
             cursor = connection.execute(
                 f"""
                 UPDATE chapters
                 SET {", ".join(assignments)}
-                WHERE chapter_id = ?
+                WHERE
+                    task_id = ?
+                    AND chapter_id = ?
                 """,
                 values,
             )
@@ -1288,6 +1320,39 @@ class ChapterRepository:
             )
 
         return cursor.rowcount == 1
+
+    def interrupt_stale_attempts(
+        self,
+    ) -> int:
+        """
+        Close attempt rows left open by a dead process.
+
+        A hard crash (kill -9, power loss) leaves attempts in
+        RUNNING with finished_at NULL forever.  Startup recovery
+        calls this so the attempt history reflects reality: those
+        attempts were interrupted, and finished attempts keep
+        their recorded outcome untouched.
+
+        Returns:
+            Number of attempt rows closed.
+        """
+        with self.database.connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE task_attempts
+                SET
+                    status = 'INTERRUPTED',
+                    error = COALESCE(
+                        error,
+                        'interrupted by process restart'
+                    ),
+                    finished_at = ?
+                WHERE finished_at IS NULL
+                """,
+                (utc_now().isoformat(),),
+            )
+
+        return int(cursor.rowcount or 0)
 
 
 class AttemptRepository:

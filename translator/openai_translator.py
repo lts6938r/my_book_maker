@@ -8,6 +8,7 @@ from typing import Any
 
 from openai import (
     APIConnectionError,
+    APIStatusError,
     APITimeoutError,
     AuthenticationError,
     InternalServerError,
@@ -16,8 +17,10 @@ from openai import (
 )
 
 from translation.exceptions import (
+    TranslationAPIStatusError,
     TranslationAuthenticationError,
     TranslationConnectionError,
+    TranslationEmptyResponseError,
     TranslationRateLimitError,
     TranslationServerError,
     TranslationTimeoutError,
@@ -55,7 +58,25 @@ class OpenaiAPI(Base):
     DEFAULT_PROMPT = (
         "Please help me to translate the following text "
         "to {language}. Return only the translated content "
-        "without including the origin text. Text: {text}"
+        "without including the origin text. "
+        "Keep proper nouns such as personal names, place names "
+        "and organization names in their original written form; "
+        "do not translate or transliterate them. "
+        "When translating into Japanese or Korean, such names "
+        "may be kept in Chinese characters. "
+        "Text: {text}"
+    )
+
+    DEFAULT_SYS_MSG = (
+        "You are a professional translator. "
+        "Keep proper nouns such as personal names, place names "
+        "and organization names in their original written form; "
+        "do not translate or transliterate them into the target "
+        "language. For example, \"Napoleon\" stays \"Napoleon\", "
+        "\"London\" stays \"London\". "
+        "When translating into Japanese or Korean, such names "
+        "may be kept in Chinese characters instead. "
+        "Output only the translation."
     )
 
     def __init__(
@@ -196,6 +217,12 @@ class OpenaiAPI(Base):
                 # the SDK at one attempt prevents nested backoff and duplicate
                 # 429 handling.
                 max_retries=0,
+                # The SDK default (600s) lets one slow or hung
+                # provider request stall a worker - and via the
+                # per-key limiter, every worker sharing that key -
+                # for ten minutes.  Fail earlier so the gateway
+                # can cool the key down and fail over.
+                timeout=120.0,
             )
 
         return (
@@ -238,7 +265,7 @@ class OpenaiAPI(Base):
             messages.append(
                 {
                     "role": "system",
-                    "content": ("You are a professional translator."),
+                    "content": self.DEFAULT_SYS_MSG,
                 }
             )
 
@@ -386,6 +413,22 @@ class OpenaiAPI(Base):
         ):
             raise TranslationServerError(str(exc)) from exc
 
+        # Unmapped HTTP status errors (404, 400, 422, ...) must not
+        # escape as raw SDK exceptions: the gateway would then be
+        # unable to cool down the key or fail over to another key.
+        if isinstance(
+            exc,
+            APIStatusError,
+        ):
+            raise TranslationAPIStatusError(
+                str(exc),
+                status_code=getattr(
+                    exc,
+                    "status_code",
+                    None,
+                ),
+            ) from exc
+
         raise exc
 
     # =========================================================
@@ -413,7 +456,8 @@ class OpenaiAPI(Base):
         request_id = new_request_id()
 
         with log_context(
-            api_key_id=key_id,
+            # Masked: the raw api_key must never reach log output.
+            api_key_id=self._safe_key_id(key_id),
             request_id=request_id,
         ):
             logger.info("translation API request started")
@@ -524,12 +568,16 @@ class OpenaiAPI(Base):
             traceback.print_exc()
 
         if content is None:
-            raise RuntimeError("Translation API returned empty content")
+            raise TranslationEmptyResponseError(
+                "Translation API returned empty content"
+            )
 
         translated_text = str(content)
 
         if not translated_text.strip():
-            raise RuntimeError("Translation API returned empty content")
+            raise TranslationEmptyResponseError(
+                "Translation API returned empty content"
+            )
 
         self.save_context(
             text,

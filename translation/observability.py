@@ -146,32 +146,34 @@ def configure_logging(
 
     root = logging.getLogger()
 
-    if root.handlers:
-        return
+    if not root.handlers:
+        handler = logging.StreamHandler()
 
-    handler = logging.StreamHandler()
-
-    handler.setFormatter(
-        logging.Formatter(
-            fmt=(
-                "%(asctime)s "
-                "%(levelname)s "
-                "[thread=%(thread_name)s] "
-                "[task=%(task_id)s] "
-                "[chapter=%(chapter_id)s] "
-                "[worker=%(worker_id)s] "
-                "[key=%(api_key_id)s] "
-                "[request=%(request_id)s] "
-                "%(name)s: "
-                "%(message)s"
-            ),
-            datefmt="%Y-%m-%d %H:%M:%S",
+        handler.setFormatter(
+            logging.Formatter(
+                fmt=(
+                    "%(asctime)s "
+                    "%(levelname)s "
+                    "[thread=%(thread_name)s] "
+                    "[task=%(task_id)s] "
+                    "[chapter=%(chapter_id)s] "
+                    "[worker=%(worker_id)s] "
+                    "[key=%(api_key_id)s] "
+                    "[request=%(request_id)s] "
+                    "%(name)s: "
+                    "%(message)s"
+                ),
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
         )
-    )
 
-    handler.addFilter(ContextFilter())
+        handler.addFilter(ContextFilter())
 
-    root.addHandler(handler)
+        root.addHandler(handler)
+
+    # Set the level even when handlers already exist (e.g. pytest's
+    # capture handler), otherwise INFO records are dropped at the
+    # logger level and request-level logs stay invisible.
     root.setLevel(level)
 
 

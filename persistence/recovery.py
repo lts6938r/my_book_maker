@@ -61,6 +61,13 @@ class TaskRecovery:
         )
 
         # -----------------------------------------------------
+        # Close attempt rows left open by a dead process so the
+        # execution history reflects reality.
+        # -----------------------------------------------------
+
+        self.chapter_repository.interrupt_stale_attempts()
+
+        # -----------------------------------------------------
         # Recalculate parent task progress.
         # -----------------------------------------------------
 

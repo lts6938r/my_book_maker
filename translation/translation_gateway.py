@@ -5,16 +5,21 @@ from dataclasses import dataclass
 from typing import Any
 
 from translation.api_key_pool import APIKeyPool
+from translation.observability import get_logger
 
 from .backoff import exponential_backoff
 from .exceptions import (
+    TranslationAPIStatusError,
     TranslationAuthenticationError,
     TranslationConnectionError,
+    TranslationEmptyResponseError,
     TranslationRateLimitError,
     TranslationServerError,
     TranslationTimeoutError,
 )
 from .key_rate_limiter import KeyRateLimiter, RateLimiter
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -137,14 +142,32 @@ class TranslationGateway:
                                 cooldown=retry_after,
                             )
 
+                            logger.warning(
+                                "gateway_key_rate_limited "
+                                "key=%s cooldown=%.1fs "
+                                "retry=%d/%d",
+                                hash(key_id),
+                                retry_after,
+                                retry_count + 1,
+                                self.max_retries,
+                            )
+
                             last_error = exc
 
                             if retry_count >= self.max_retries:
                                 raise
 
+                            # The limited key is already cooling down
+                            # in the pool, so the next acquire fails
+                            # over to a healthy key immediately.  Only
+                            # regular backoff is needed here; sleeping
+                            # for retry_after would stall every worker
+                            # and every other key for the whole
+                            # cooldown window.  When no healthy key
+                            # exists, acquire() itself waits for the
+                            # cooldown to expire.
                             self._sleep_before_retry(
-                                retry_count,
-                                retry_after=retry_after,
+                                retry_count
                             )
 
                             continue
@@ -154,6 +177,14 @@ class TranslationGateway:
                             self.api_key_pool.report_failure(
                                 key_id,
                                 disable=True,
+                            )
+
+                            logger.warning(
+                                "gateway_key_disabled "
+                                "key=%s retry=%d/%d",
+                                hash(key_id),
+                                retry_count + 1,
+                                self.max_retries,
                             )
 
                             last_error = exc
@@ -171,11 +202,26 @@ class TranslationGateway:
                             TranslationTimeoutError,
                             TranslationConnectionError,
                             TranslationServerError,
+                            TranslationAPIStatusError,
+                            TranslationEmptyResponseError,
                         ) as exc:
 
                             self.api_key_pool.report_failure(
                                 key_id,
                                 cooldown=self.cooldown_seconds,
+                            )
+
+                            logger.warning(
+                                "gateway_retry "
+                                "type=%s key=%s "
+                                "cooldown=%.1fs "
+                                "retry=%d/%d error=%s",
+                                type(exc).__name__,
+                                hash(key_id),
+                                self.cooldown_seconds,
+                                retry_count + 1,
+                                self.max_retries,
+                                exc,
                             )
 
                             last_error = exc
@@ -206,6 +252,8 @@ class TranslationGateway:
                 TranslationTimeoutError,
                 TranslationConnectionError,
                 TranslationServerError,
+                TranslationAPIStatusError,
+                TranslationEmptyResponseError,
             ) as exc:
 
                 last_error = exc

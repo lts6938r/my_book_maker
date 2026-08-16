@@ -67,6 +67,7 @@ def test_running_chapter_is_recovered_and_executed(
     assert recovery.recover() == 1
 
     record = chapter_repository.get(
+        "task-1",
         "chapter-1"
     )
 

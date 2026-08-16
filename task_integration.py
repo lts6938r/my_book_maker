@@ -31,7 +31,10 @@ from pathlib import Path
 from typing import Any
 
 from task_system import ChapterTask, TaskExecutionResult
-from translation.observability import get_logger
+from translation.observability import (
+    get_logger,
+    log_context,
+)
 from translation.translation_gateway import TranslationGateway
 
 logger = get_logger(__name__)
@@ -516,10 +519,9 @@ class JSONFileTaskExecutor:
 
         One invocation represents one execution attempt.
 
-        Any exception is converted into FAILURE.
-
-        WorkerPool is responsible for deciding whether that failure should
-        become a retry.
+        A runtime exception becomes a RETRY request.  WorkerPool
+        applies the configured RetryPolicy budget and decides
+        whether the chapter is re-executed or marked FAILED.
         """
 
         if chapter_task.task_id != self.task_id:
@@ -531,6 +533,24 @@ class JSONFileTaskExecutor:
             return TaskExecutionResult.failure_result(
                 "ChapterTask chapter_id does not match executor chapter_id"
             )
+
+        # Populate [task=][chapter=][worker=] fields for every log
+        # record emitted by this attempt - executor, gateway and
+        # translator alike - so request lines can be correlated to
+        # chapters without parsing message bodies.
+        with log_context(
+            task_id=self.task_id,
+            chapter_id=self.chapter_id,
+            worker_id=worker_id,
+        ):
+            return self._execute_chapter_locked(chapter_task, worker_id)
+
+    def _execute_chapter_locked(
+        self,
+        chapter_task: ChapterTask,
+        worker_id: str | None = None,
+    ) -> TaskExecutionResult:
+        """Body of execute_chapter; runs inside the caller's log context."""
 
         with self._execution_lock:
             try:
@@ -590,7 +610,12 @@ class JSONFileTaskExecutor:
                     worker_id,
                 )
 
-                return TaskExecutionResult.failure_result(error)
+                # A runtime failure is a retry request, not a verdict.
+                # WorkerPool applies the configured RetryPolicy budget
+                # and either requeues this chapter or marks it FAILED.
+                return TaskExecutionResult.retry_result(
+                    error
+                )
 
     def _complete_empty_or_finished_chapter(
         self,

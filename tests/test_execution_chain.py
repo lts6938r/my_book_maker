@@ -17,11 +17,17 @@ from task_system import (
     ChapterTask,
     ChapterTaskStatus,
     Task,
+    TaskExecutionStatus,
     TaskQueue,
     TaskStatus,
 )
+from task_integration import JSONFileTaskExecutor
 from translation.api_key_pool import APIKeyPool
-from translation.exceptions import TranslationAuthenticationError
+from translation.exceptions import (
+    TranslationAPIStatusError,
+    TranslationAuthenticationError,
+    TranslationEmptyResponseError,
+)
 from translation.key_rate_limiter import KeyRateLimiter
 from translation.rate_limiter import RateLimiter
 from translation.translation_gateway import TranslationGateway
@@ -80,6 +86,35 @@ class FailingTranslator:
         self.calls.append(api_key)
 
         raise TranslationAuthenticationError("invalid API key")
+
+
+class StatusErrorFailoverTranslator:
+    """
+    Fake translator that simulates a provider returning an unmapped
+    HTTP status error (e.g. transient 404) for one key only.
+    """
+
+    def __init__(self, broken_api_key: str) -> None:
+        self.broken_api_key = broken_api_key
+        self.calls: list[str] = []
+
+    def translate(
+        self,
+        text: str,
+        language: str,
+        *,
+        api_key: str,
+        **kwargs: Any,
+    ) -> str:
+        self.calls.append(api_key)
+
+        if api_key == self.broken_api_key:
+            raise TranslationAPIStatusError(
+                "Error code: 404",
+                status_code=404,
+            )
+
+        return f"[{language}] {text}"
 
 
 # ============================================================
@@ -286,7 +321,10 @@ def test_chapter_task_persistence_round_trip(
 
     assert created is True
 
-    record = chapter_repository.get("chapter-1")
+    record = chapter_repository.get(
+        "task-1",
+        "chapter-1",
+    )
 
     assert record is not None
     assert record["chapter_id"] == "chapter-1"
@@ -347,9 +385,15 @@ def test_startup_recovers_running_chapters_and_enqueues_runnable(
 
     assert loaded == 2
 
-    chapter_1 = chapter_repository.get("chapter-1")
+    chapter_1 = chapter_repository.get(
+        "recovery-task",
+        "chapter-1",
+    )
 
-    chapter_2 = chapter_repository.get("chapter-2")
+    chapter_2 = chapter_repository.get(
+        "recovery-task",
+        "chapter-2",
+    )
 
     assert chapter_1 is not None
     assert chapter_2 is not None
@@ -512,6 +556,7 @@ def test_full_chapter_execution_chain(
     # --------------------------------------------------------
 
     assert chapter_repository.update_status(
+        "full-task",
         "chapter-1",
         ChapterTaskStatus.RUNNING,
     )
@@ -543,6 +588,7 @@ def test_full_chapter_execution_chain(
     # --------------------------------------------------------
 
     assert chapter_repository.update_result(
+        "full-task",
         "chapter-1",
         result_path="memory://chapter-1",
         source_hash="hash-1",
@@ -553,6 +599,7 @@ def test_full_chapter_execution_chain(
     # --------------------------------------------------------
 
     assert chapter_repository.update_status(
+        "full-task",
         "chapter-1",
         ChapterTaskStatus.SUCCESS,
     )
@@ -576,7 +623,10 @@ def test_full_chapter_execution_chain(
     # Verify chapter
     # --------------------------------------------------------
 
-    chapter_record = chapter_repository.get("chapter-1")
+    chapter_record = chapter_repository.get(
+        "full-task",
+        "chapter-1",
+    )
 
     assert chapter_record is not None
 
@@ -641,19 +691,24 @@ def test_failed_chapter_can_be_retried(
     )
 
     assert chapter_repository.update_status(
+        "retry-task",
         "retry-chapter",
         ChapterTaskStatus.FAILED,
         error="temporary translation error",
     )
 
     retry_count = chapter_repository.increment_retry(
+        "retry-task",
         "retry-chapter",
         error="temporary translation error",
     )
 
     assert retry_count == 1
 
-    record = chapter_repository.get("retry-chapter")
+    record = chapter_repository.get(
+        "retry-task",
+        "retry-chapter",
+    )
 
     assert record is not None
     assert record["status"] == "FAILED"
@@ -742,7 +797,10 @@ def test_restart_simulation(
 
     assert loaded == 1
 
-    recovered = chapter_repository_b.get("restart-chapter")
+    recovered = chapter_repository_b.get(
+        "restart-task",
+        "restart-chapter",
+    )
 
     assert recovered is not None
 
@@ -797,11 +855,13 @@ def test_parent_progress_is_derived_from_chapters(
 
     # Two successful chapters.
     chapter_repository.update_status(
+        "progress-task",
         "chapter-1",
         ChapterTaskStatus.SUCCESS,
     )
 
     chapter_repository.update_status(
+        "progress-task",
         "chapter-2",
         ChapterTaskStatus.SUCCESS,
     )
@@ -819,6 +879,7 @@ def test_parent_progress_is_derived_from_chapters(
 
     # Last chapter succeeds.
     chapter_repository.update_status(
+        "progress-task",
         "chapter-3",
         ChapterTaskStatus.SUCCESS,
     )
@@ -865,3 +926,342 @@ def create_persisted_task_with_chapters(
         assert created is True
 
     return task
+
+
+# ============================================================
+# 10. Gateway failover on unmapped API status errors (404 etc.)
+# ============================================================
+
+
+def test_translation_gateway_fails_over_on_api_status_error():
+    """
+    An unmapped HTTP status error (e.g. transient 404) must:
+        - cool down the offending key
+        - retry and fail over to the other key
+        - ultimately succeed
+    """
+
+    translator = StatusErrorFailoverTranslator(
+        broken_api_key="key-1-value",
+    )
+
+    pool = APIKeyPool(
+        configs=[
+            {
+                "key_id": "key-1",
+                "api_key": "key-1-value",
+            },
+            {
+                "key_id": "key-2",
+                "api_key": "key-2-value",
+            },
+        ]
+    )
+
+    gateway = TranslationGateway(
+        translator=translator,
+        api_key_pool=pool,
+        rate_limiter=RateLimiter(
+            max_concurrent=2,
+        ),
+        key_rate_limiter=KeyRateLimiter(
+            max_concurrent_per_key=1,
+        ),
+        max_retries=2,
+        backoff_base=0.001,
+        backoff_max=0.01,
+        cooldown_seconds=30.0,
+    )
+
+    result = gateway.translate(
+        "hello",
+        "zh",
+    )
+
+    assert result == "[zh] hello"
+
+    assert translator.calls == [
+        "key-1-value",
+        "key-2-value",
+    ]
+
+    key_1 = pool.get_key("key-1")
+
+    assert key_1 is not None
+    assert key_1.status == APIKeyStatus.COOLDOWN
+
+
+def test_translation_gateway_raises_api_status_error_when_exhausted():
+    """
+    When every attempt fails with an API status error, the gateway
+    gives up after the retry budget instead of hanging.
+    """
+
+    class AlwaysStatusErrorTranslator:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def translate(
+            self,
+            text: str,
+            language: str,
+            *,
+            api_key: str,
+            **kwargs: Any,
+        ) -> str:
+            self.calls.append(api_key)
+
+            raise TranslationAPIStatusError(
+                "Error code: 404",
+                status_code=404,
+            )
+
+    translator = AlwaysStatusErrorTranslator()
+
+    pool = APIKeyPool(
+        configs=[
+            {
+                "key_id": "key-1",
+                "api_key": "key-1-value",
+            },
+        ]
+    )
+
+    gateway = TranslationGateway(
+        translator=translator,
+        api_key_pool=pool,
+        rate_limiter=RateLimiter(
+            max_concurrent=1,
+        ),
+        key_rate_limiter=KeyRateLimiter(
+            max_concurrent_per_key=1,
+        ),
+        max_retries=1,
+        backoff_base=0.001,
+        backoff_max=0.01,
+        cooldown_seconds=0.0,
+    )
+
+    with pytest.raises(
+        TranslationAPIStatusError,
+    ):
+        gateway.translate(
+            "hello",
+            "zh",
+        )
+
+    assert len(translator.calls) == 2
+
+
+# ============================================================
+# 11. Empty API responses fail over at gateway level
+# ============================================================
+
+
+def test_translation_gateway_fails_over_on_empty_response():
+    """
+    A reasoning model that answers with empty content must be
+    treated as a retryable key-level failure: cool the key down
+    and translate via the other key without escalating to a
+    chapter retry.
+    """
+
+    class EmptyThenWorkingTranslator:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def translate(
+            self,
+            text: str,
+            language: str,
+            *,
+            api_key: str,
+            **kwargs: Any,
+        ) -> str:
+            self.calls.append(api_key)
+
+            if api_key == "empty-key-value":
+                raise TranslationEmptyResponseError(
+                    "Translation API returned empty content"
+                )
+
+            return f"[{language}] {text}"
+
+    translator = EmptyThenWorkingTranslator()
+
+    pool = APIKeyPool(
+        configs=[
+            {
+                "key_id": "empty-key",
+                "api_key": "empty-key-value",
+            },
+            {
+                "key_id": "good-key",
+                "api_key": "good-key-value",
+            },
+        ]
+    )
+
+    gateway = TranslationGateway(
+        translator=translator,
+        api_key_pool=pool,
+        rate_limiter=RateLimiter(
+            max_concurrent=2,
+        ),
+        key_rate_limiter=KeyRateLimiter(
+            max_concurrent_per_key=1,
+        ),
+        max_retries=2,
+        backoff_base=0.001,
+        backoff_max=0.01,
+        cooldown_seconds=30.0,
+    )
+
+    result = gateway.translate(
+        "hello",
+        "zh",
+    )
+
+    assert result == "[zh] hello"
+
+    assert translator.calls == [
+        "empty-key-value",
+        "good-key-value",
+    ]
+
+    key = pool.get_key("empty-key")
+
+    assert key is not None
+    assert key.status == APIKeyStatus.COOLDOWN
+
+
+# ============================================================
+# 12. Executor delegates retry decisions to WorkerPool
+# ============================================================
+
+
+def test_executor_propagates_log_context(
+    tmp_path: Path,
+):
+    """
+    Chapter execution must run inside log_context so that
+    [task=][chapter=][worker=] fields are populated for every
+    log record emitted by executor, gateway and translator.
+    """
+
+    from translation.observability import (
+        current_log_context,
+    )
+
+    json_path = tmp_path / "chapter_ctx.json"
+
+    json_path.write_text(
+        '[{"original": "hello", "translated": ""}]',
+        encoding="utf-8",
+    )
+
+    observed = []
+
+    class ContextCapturingGateway:
+        def translate(
+            self,
+            text: str,
+            language: str,
+            **kwargs: Any,
+        ) -> str:
+            observed.append(
+                current_log_context()
+            )
+            return f"[{language}] {text}"
+
+    executor = JSONFileTaskExecutor(
+        json_path=str(json_path),
+        translator=None,
+        language="zh",
+        task_id="ctx-task",
+        chapter_id="chapter_ctx",
+        chapter_index=0,
+        translation_gateway=(
+            ContextCapturingGateway()
+        ),
+    )
+
+    chapter_task = ChapterTask(
+        task_id="ctx-task",
+        chapter_id="chapter_ctx",
+        status=ChapterTaskStatus.RUNNING,
+    )
+
+    result = executor.execute_chapter(
+        chapter_task,
+        worker_id="worker-ctx",
+    )
+
+    assert (
+        result.status == TaskExecutionStatus.SUCCESS
+    )
+
+    assert len(observed) == 1
+
+    context = observed[0]
+
+    assert context.task_id == "ctx-task"
+    assert context.chapter_id == "chapter_ctx"
+    assert context.worker_id == "worker-ctx"
+
+    # Context is scoped: it does not leak outside execution.
+    assert (
+        current_log_context().task_id is None
+    )
+
+
+def test_executor_requests_retry_on_runtime_failure(
+    tmp_path: Path,
+):
+    """
+    A runtime exception during chapter execution must surface as a
+    RETRY result.  WorkerPool then applies its RetryPolicy budget;
+    the executor must not pre-decide permanent failure.
+    """
+
+    json_path = tmp_path / "chapter_retry.json"
+
+    json_path.write_text(
+        '[{"original": "hello", "translated": ""}]',
+        encoding="utf-8",
+    )
+
+    class BrokenGateway:
+        def translate(
+            self,
+            text: str,
+            language: str,
+            **kwargs: Any,
+        ) -> str:
+            raise RuntimeError("API exploded")
+
+    executor = JSONFileTaskExecutor(
+        json_path=str(json_path),
+        translator=None,
+        language="zh",
+        task_id="retry-task",
+        chapter_id="chapter_retry",
+        chapter_index=0,
+        translation_gateway=BrokenGateway(),
+    )
+
+    chapter_task = ChapterTask(
+        task_id="retry-task",
+        chapter_id="chapter_retry",
+        status=ChapterTaskStatus.RUNNING,
+    )
+
+    result = executor.execute_chapter(
+        chapter_task,
+        worker_id="worker-1",
+    )
+
+    assert result.status == TaskExecutionStatus.RETRY
+
+    assert result.error is not None
+    assert "API exploded" in result.error
