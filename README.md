@@ -153,6 +153,85 @@ loader.rebuild_from_json_dir(
 | 进程崩溃 / kill -9 / 超时中断 | 重启后 TaskStartup 恢复：RUNNING→RETRYING 重跑、PENDING 继续执行、SUCCESS 跳过；残留 attempt 关闭为 INTERRUPTED |
 | 单请求耗时过长 | 显式 120s 超时，避免一个慢请求拖住整个流水线 |
 
+## 开发过程中发现并修复的真实 Bug
+
+以下问题全部由真实运行或专门测试（故障注入、硬崩溃、中批量基准）暴露，
+修复后均配套回归测试。记录于此作为设计依据：错误分类体系与两层重试的
+现状，是被这些真实故障塑造的。
+
+**1. 未映射 HTTP 错误（404 等）穿透 Gateway，直接打死章节**
+- 现象：多章节真实测试中 SenseNova 间歇性返回 404，章节立即 FAILED，
+  且 `retry_count=2` 配置下没有任何重试发生。
+- 根因：`_raise_translation_error` 只映射 429/401/超时/连接/5xx，其余
+  SDK 异常原样上抛；Gateway 不认识便无法冷却 Key 或 failover。
+- 修复：新增 `TranslationAPIStatusError`，未映射的 `APIStatusError`
+  统一转换；Gateway 按"Key 冷却 + 重试（自然切换到其他 Key）"处理。
+
+**2. Chapter 级重试是死代码**
+- 现象：同上——executor 捕获任何异常后返回 `failure_result`，而
+  WorkerPool 只对 `RETRY` 结果走重试预算，章节一次失败即终态。
+- 修复：异常路径改返回 `retry_result`，由 WorkerPool 的 RetryPolicy
+  预算决定重试还是 FAILED（配置错误类失败仍为不可重试的 FAILURE）。
+
+**3. 429 时全局睡眠，健康 Key 陪等**
+- 现象：故障注入场景中一次 429 导致整体停摆 96 秒并触发多余的章节重试。
+- 根因：429 分支把 `retry_after`（默认 30s 冷却）同时用作全局重试前
+  睡眠——即使池里有健康 Key，每个 worker 也先睡满冷却窗口。
+- 修复：被限流的 Key 已在池内冷却，重试前只做常规指数退避；仅当所有
+  Key 都在冷却时才由 `acquire()` 阻塞等待。修复后该场景 <2s。
+
+**4. 空响应（reasoning 模型只返回思考过程）绕过错误分类**
+- 现象：中批量运行中一个 SenseNova 请求耗时 8 分钟，HTTP 200 但
+  `content` 为空；抛裸 `RuntimeError` 穿透 Gateway，被迫走昂贵的整章重试。
+- 修复：新增 `TranslationEmptyResponseError`，按 Key 级可重试处理
+  （冷却 + 换 Key），不再升级到章节重试。
+
+**5. 单请求无显式超时，慢请求拖垮流水线**
+- 现象：上述 8 分钟请求期间，一个 worker 全程挂起，另一 worker 被单 Key
+  并发限流阻塞，有效并发跌到接近 1 且健康 Key 闲置。
+- 修复：OpenAI 客户端显式 `timeout=120s`（SDK 默认 600s），超时后按
+  TranslationTimeoutError 冷却并 failover。
+
+**6. join 超时 / Ctrl+C 路径从未真正跑通过**
+- 现象：中批量触发 `queue.join` 超时后，`cmd_translate` 调用
+  `pool.shutdown(wait=True, cancel_pending=True)` 抛 `TypeError`，
+  进程以退出码 1 崩溃。
+- 根因：`WorkerPool.shutdown()` 从不接受 `cancel_pending` 参数，
+  该路径此前无任何测试覆盖。
+- 修复：移除错误参数（现有语义已满足需求：停止接新任务、在途跑完），
+  未完成章节保持 PENDING 由下次恢复拾起；后续真实 resume 验证干净退出。
+
+**7. API Key 明文写入日志**
+- 现象：中批量日志的 `[key=...]` 上下文字段输出完整 api_key。
+- 根因：`log_context(api_key_id=key_id)` 使用的 key_id 在未显式配置时
+  回退为 api_key 本身。
+- 修复：上下文字段统一走 `_safe_key_id` 掩码（`nvap...l1SO`）；
+  已产生的日志文件同步清洗。
+
+**8. 跨任务章节身份泄漏（最严重）**
+- 现象：新建任务被打印 "Existing chapter: chapter_001 status=SUCCESS"
+  后跳过执行，任务永远停在 0/0，JSON 未翻译。
+- 根因：`ChapterRepository` 的 `get`/`update_status`/`increment_retry`/
+  `update_result` 只按 `chapter_id` 查询更新、忽略 `task_id`——而表结构
+  本身以 `(task_id, chapter_id)` 为复合主键。两本书存在同名章节时，
+  状态读写会串到另一本书上，直接破坏断点恢复与幂等。
+- 修复：四个方法全部改为复合键签名，task_cli 持久化回调与全部测试
+  调用点同步更新。此前的测试恰好单书运行而未暴露。
+
+**9. 崩溃残留的 open attempt 永不关闭**
+- 现象：硬崩溃后在途 attempt 永远停留在 RUNNING、`finished_at` 为
+  NULL，执行历史失真。
+- 修复：`TaskStartup` 恢复时将所有未关闭 attempt 标记为 INTERRUPTED
+  并补齐 finished_at（幂等，已有结果的 attempt 不受影响）。
+
+**10. 日志上下文字段恒为 None、后台运行时输出积压**
+- 现象：`[task=][chapter=][worker=]` 字段全为 None（信息只能从消息体
+  解析）；stdout 重定向到文件时块缓冲，`[Task]` 进度行直到进程退出才出现；
+  且 `task_cli` 从未调用 `configure_logging()`，真实运行时无 INFO 日志。
+- 修复：executor 执行期间进入 `log_context`；入口对 stdout/stderr 启用
+  行缓冲；`configure_logging` 在已有 handler 时也设置 level，
+  `cmd_translate` 入口统一调用。
+
 ## 项目结构
 
 ```
@@ -201,3 +280,8 @@ python scripts/medium_batch_analyze.py test_data/medium_batch.log   # 统计 429
   不做 100% 强保证；自定义 prompt 时由自定义内容接管。
 - `hash(key_id)` 的 key 指纹按进程随机（Python hash 加盐），仅用于单次运行内的
   key 分布统计，跨日志不可比对。
+- **已知未修复限制**：APIKeyPool 无在途（in-flight）感知——当一个 Key 的请求
+  占满单 Key 并发额度时，后来者会在该 Key 的限流器上阻塞，即使此刻有健康的
+  其他 Key 空闲（中批量实测：一个 8 分钟慢请求期间另一 worker 被阻塞）。
+  120s 请求超时显著缩短了最坏阻塞时长；如需彻底解决，需让 acquire 感知
+  各 Key 的在途数量并跳过饱和 Key。
