@@ -31,6 +31,7 @@ class APIKeyPool:
     ) -> None:
         self._keys: dict[str, APIKey] = {}
         self._lock = threading.RLock()
+        self._cursor = 0
 
         for config in configs or []:
             key_id = (
@@ -119,13 +120,35 @@ class APIKeyPool:
         """
         Find one currently usable key.
 
+        Selection uses a round-robin cursor: each grant
+        advances the scan start position, so requests are
+        distributed evenly across healthy keys instead of
+        piling onto the first key in config order.  Keys in
+        cooldown or disabled are skipped without advancing
+        past their position twice.
+
         The selection is protected by the pool lock.
         """
 
         with self._lock:
             now = datetime.now(UTC)
 
-            for key in self._keys.values():
+            keys = list(self._keys.values())
+
+            if not keys:
+                return None
+
+            selected: APIKey | None = None
+
+            for offset in range(
+                len(keys),
+            ):
+                index = (
+                    self._cursor
+                    + offset
+                ) % len(keys)
+
+                key = keys[index]
 
                 # ------------------------------------------------
                 # Disabled
@@ -168,12 +191,23 @@ class APIKeyPool:
                 # Acquire
                 # ------------------------------------------------
 
-                key.request_count += 1
-                key.last_used_at = now
+                selected = key
 
-                return key
+                # Next scan starts after the granted key so
+                # concurrent workers spread across the pool.
+                self._cursor = (
+                    index + 1
+                ) % len(keys)
 
-        return None
+                break
+
+            if selected is None:
+                return None
+
+            selected.request_count += 1
+            selected.last_used_at = now
+
+            return selected
 
     def _release(
         self,

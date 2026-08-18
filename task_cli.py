@@ -265,6 +265,7 @@ def build_translation_gateway(
     temperature: float,
     context_flag: bool,
     context_paragraph_limit: int,
+    worker_count: int = 2,
 ) -> TranslationGateway:
 
     translator = OpenaiAPI(
@@ -283,12 +284,18 @@ def build_translation_gateway(
         clients_config
     )
 
+    # Use sensible defaults based on the number of clients and workers.
+    # WorkerPool is the primary concurrency driver; the rate limiters are
+    # safety nets to prevent overwhelming API endpoints.
+    client_count = len(clients_config)
+    target_concurrency = min(worker_count, client_count * 2)
+
     rate_limiter = RateLimiter(
-        max_concurrent=2,
+        max_concurrent=max(target_concurrency, 2),
     )
 
     key_rate_limiter = KeyRateLimiter(
-        max_concurrent_per_key=1,
+        max_concurrent_per_key=2,
     )
 
     gateway = TranslationGateway(
@@ -422,6 +429,11 @@ def cmd_translate(
                 args,
                 "context_paragraph_limit",
                 3,
+            ),
+            worker_count=getattr(
+                args,
+                "worker_count",
+                2,
             ),
         )
     )
